@@ -93,8 +93,13 @@ export interface InterviewInput {
   role: string;
   roundType: RoundType;
   jobDescription: string;
-  /** The candidate's own instructions for how answers should sound, e.g. "Keep it short, definition then example". */
+  /**
+   * The candidate's interview brief: extra facts about themselves, projects and skills to highlight,
+   * topics to avoid, and how they want answers to sound. Attached to every live answer.
+   */
   instructions: string;
+  /** The answer model for this interview (an ANSWER_MODELS id); '' = the user's default. */
+  answerModel?: string;
 }
 
 /** Where the candidate is with an interview. */
@@ -155,7 +160,11 @@ export const PROFILE_LIMITS = {
   maxCompanyChars: 120,
   maxRoleChars: 120,
   maxJobDescriptionChars: 20_000,
-  maxInstructionsChars: 1_000,
+  /**
+   * The interview brief. Generous on purpose (about 12k tokens, cached with the resume): it is only a
+   * guard against pasting something absurd, not a limit anyone writing a brief should reach.
+   */
+  maxInstructionsChars: 50_000,
   maxNotesChars: 5_000,
   /** Edited profile, as JSON. */
   maxProfileChars: 60_000,
@@ -191,6 +200,9 @@ export const INSTRUCTION_IDEAS = [
   'Sound casual and friendly, not formal',
   'Always link answers to my own projects',
   'Give a little more detail and depth',
+  'Projects to highlight first: ',
+  'Skills and technologies to emphasise: ',
+  'Topics to avoid bringing up: ',
 ] as const;
 
 export const RESUME_TYPES: Record<string, 'pdf' | 'docx' | 'text'> = {

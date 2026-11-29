@@ -70,8 +70,8 @@ export function readiness(i: InterviewInput, resume: Resume | null | undefined) 
     { key: 'field', label: 'Field', hint: 'Sets the vocabulary answers use', done: Boolean(i.field.trim()), weight: 10 },
     {
       key: 'style',
-      label: 'Answer style',
-      hint: 'Answers sound the way you speak',
+      label: 'Interview brief',
+      hint: 'Answers highlight what you want, the way you speak',
       done: Boolean(i.instructions.trim()),
       weight: 10,
     },

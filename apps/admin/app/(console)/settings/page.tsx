@@ -1,10 +1,13 @@
 'use client';
 import { useEffect, useState } from 'react';
-import { Check, Construction, Cpu, Gauge, Plus, Trash2 } from 'lucide-react';
-import type { AppSettings } from '@parakeet/shared';
+import { Check, Construction, Cpu, Gauge, Plus, SlidersHorizontal, Trash2 } from 'lucide-react';
+import { ANSWER_MODELS, AUTO_ANSWER_MODEL, MODEL_PICKER_PLANS, planLabel, type AppSettings } from '@parakeet/shared';
 import { adminApi } from '@/lib/api';
 import { useAction, useAsync } from '@/lib/useAsync';
 import { Card, ErrorNote, PageHeader, Spinner } from '@/components/ui';
+
+/** The models an admin can offer in the user's picker. */
+const PICKABLE = ANSWER_MODELS.filter((m) => m.id !== AUTO_ANSWER_MODEL);
 
 export default function SettingsPage() {
   const [r] = useAsync(() => adminApi<AppSettings>('/admin/settings'), []);
@@ -26,6 +29,18 @@ export default function SettingsPage() {
   const set = <K extends keyof AppSettings>(k: K, v: AppSettings[K]) => {
     setForm({ ...form, [k]: v });
     setSaved(false);
+  };
+
+  /** Adds or removes `item` from a list setting. */
+  const toggle = (k: 'modelPickerPlans' | 'answerModels', item: string, on: boolean) =>
+    set(k, on ? [...form[k].filter((x) => x !== item), item] : form[k].filter((x) => x !== item));
+  // An empty list offers every model; ticking boxes narrows it down.
+  const offered = (id: string) => !form.answerModels.length || form.answerModels.includes(id);
+  const toggleModel = (id: string, on: boolean) => {
+    const current = form.answerModels.length ? form.answerModels : PICKABLE.map((m) => m.id);
+    const next = on ? [...current.filter((x) => x !== id), id] : current.filter((x) => x !== id);
+    // All ticked is stored as [] (also offers models added later); none ticked as ["auto"] (Recommended only).
+    set('answerModels', next.length === PICKABLE.length ? [] : next.length ? next : [AUTO_ANSWER_MODEL]);
   };
 
   const save = async (e: React.FormEvent) => {
@@ -118,6 +133,47 @@ export default function SettingsPage() {
         <button type="button" className="btn btn-secondary mt-3 !py-1.5" onClick={() => setLimits([...limits, { plan: '', limit: '0' }])}>
           <Plus size={15} /> Add plan
         </button>
+      </Card>
+
+      <Card title="Answer model choice" icon={SlidersHorizontal}>
+        <p className="mb-4 text-sm text-muted">
+          Who sees the &quot;Answer model&quot; option when setting up an interview, and which models it offers. Everyone else always
+          gets the recommended model below, and any model they picked before is ignored.
+        </p>
+        <span className="text-xs text-muted">Plans that can choose the model</span>
+        <div className="mt-1.5 mb-5 flex flex-wrap gap-4">
+          {MODEL_PICKER_PLANS.map((plan) => (
+            <label key={plan} className="flex cursor-pointer items-center gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="size-4 accent-[var(--color-brand)]"
+                checked={form.modelPickerPlans.includes(plan)}
+                onChange={(e) => toggle('modelPickerPlans', plan, e.target.checked)}
+              />
+              {planLabel(plan)}
+            </label>
+          ))}
+          {!form.modelPickerPlans.length && <span className="text-sm text-faint">Nobody: the option is hidden for all users.</span>}
+        </div>
+        <span className="text-xs text-muted">
+          Models offered (&quot;Recommended&quot; is always offered; models the server has no API key for are hidden anyway)
+        </span>
+        <div className="mt-1.5 grid gap-2 md:grid-cols-2">
+          {PICKABLE.map((m) => (
+            <label key={m.id} className="flex cursor-pointer items-start gap-2 text-sm">
+              <input
+                type="checkbox"
+                className="mt-0.5 size-4 accent-[var(--color-brand)]"
+                checked={offered(m.id)}
+                onChange={(e) => toggleModel(m.id, e.target.checked)}
+              />
+              <span>
+                {m.label}
+                <span className="block text-xs text-muted">{m.blurb}</span>
+              </span>
+            </label>
+          ))}
+        </div>
       </Card>
 
       <Card title="AI models" icon={Cpu}>

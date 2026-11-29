@@ -1,7 +1,7 @@
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import {
-  PROFILE_LIMITS, ROUND_TYPES, INTERVIEW_STAGES, type Interview, type InterviewDetail, type InterviewStage,
+  PROFILE_LIMITS, ROUND_TYPES, answerModelOption, INTERVIEW_STAGES, type Interview, type InterviewDetail, type InterviewStage,
   type InterviewSummary, type RoundType,
 } from '@parakeet/shared';
 import { requireAuth } from '../lib/auth.js';
@@ -20,6 +20,7 @@ interface InterviewRow {
   round_type: RoundType;
   jd_text: string;
   instructions: string;
+  answer_model: string;
   status: InterviewStage;
   scheduled_at: Date | null;
   notes: string;
@@ -42,6 +43,7 @@ const toInterview = (r: InterviewRow): Interview => ({
   roundType: r.round_type,
   jobDescription: r.jd_text,
   instructions: r.instructions,
+  answerModel: r.answer_model,
   stage: r.status,
   scheduledAt: r.scheduled_at?.toISOString() ?? null,
   notes: r.notes,
@@ -57,7 +59,7 @@ const toSummary = (r: SummaryRow): InterviewSummary => ({
 
 /** Columns of `public.interview_sessions i`, plus whether it is the user's active interview. */
 const COLUMNS = sql`
-  i.id, i.field, i.company, i.role, i.round_type, i.jd_text, i.instructions, i.status, i.scheduled_at, i.notes,
+  i.id, i.field, i.company, i.role, i.round_type, i.jd_text, i.instructions, i.answer_model, i.status, i.scheduled_at, i.notes,
   i.created_at, i.updated_at,
   i.id = (select a.id from public.interview_sessions a where a.user_id = i.user_id order by a.active_at desc limit 1) as active`;
 
@@ -78,6 +80,8 @@ const fields = {
   roundType: z.enum(ROUND_TYPES.map((r) => r.id) as [RoundType, ...RoundType[]]),
   jobDescription: trimmed(PROFILE_LIMITS.maxJobDescriptionChars),
   instructions: trimmed(PROFILE_LIMITS.maxInstructionsChars),
+  /** '' = the user's default. */
+  answerModel: z.string().refine((id) => id === '' || Boolean(answerModelOption(id)), 'Unknown answer model'),
 };
 
 const extra = {
@@ -93,6 +97,7 @@ const createBody = z.object({
   roundType: fields.roundType.default('general'),
   jobDescription: fields.jobDescription.default(''),
   instructions: fields.instructions.default(''),
+  answerModel: fields.answerModel.default(''),
   stage: extra.stage.default('preparing'),
   scheduledAt: extra.scheduledAt.default(null),
   notes: extra.notes.default(''),
@@ -101,11 +106,12 @@ const createBody = z.object({
 const patchBody = z.object({ ...fields, ...extra }).partial();
 
 // The desktop app's save: the active interview's context only. Older builds don't send a field or
-// instructions.
+// instructions, nor an answer model (left as it is when missing).
 const legacyBody = z.object({
   ...fields,
   field: fields.field.default(''),
   instructions: fields.instructions.default(''),
+  answerModel: fields.answerModel.optional(),
 });
 
 const COLUMN_OF = {
@@ -115,6 +121,7 @@ const COLUMN_OF = {
   roundType: 'round_type',
   jobDescription: 'jd_text',
   instructions: 'instructions',
+  answerModel: 'answer_model',
   stage: 'status',
   scheduledAt: 'scheduled_at',
   notes: 'notes',
@@ -129,6 +136,11 @@ const limitReached = (reply: FastifyReply) =>
     error: 'limit', message: `You can keep up to ${PROFILE_LIMITS.maxInterviews} interviews. Delete an old one first.`,
   });
 const notFound = (reply: FastifyReply) => reply.code(404).send({ error: 'not_found', message: 'No such interview' });
+
+/** A model picked for an interview also becomes the user's default for the next ones. */
+async function rememberDefaultModel(userId: string, model: string | undefined) {
+  if (model) await sql`update public.users set answer_model = ${model} where id = ${userId}`;
+}
 
 export default async function interviewRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth);
@@ -184,10 +196,11 @@ export default async function interviewRoutes(app: FastifyInstance) {
     if (await atLimit(req.user.id)) return limitReached(reply);
     const [created] = await sql<{ id: string }[]>`
       insert into public.interview_sessions
-        (user_id, field, company, role, round_type, jd_text, instructions, status, scheduled_at, notes)
+        (user_id, field, company, role, round_type, jd_text, instructions, answer_model, status, scheduled_at, notes)
       values (${req.user.id}, ${b.field}, ${b.company}, ${b.role}, ${b.roundType}, ${b.jobDescription},
-              ${b.instructions}, ${b.stage}, ${b.scheduledAt}, ${b.notes})
+              ${b.instructions}, ${b.answerModel}, ${b.stage}, ${b.scheduledAt}, ${b.notes})
       returning id`;
+    await rememberDefaultModel(req.user.id, b.answerModel);
     return reply.code(201).send({ interview: await findOne(req.user.id, created.id) });
   });
 
@@ -206,6 +219,7 @@ export default async function interviewRoutes(app: FastifyInstance) {
         update public.interview_sessions set ${sql(changes)}, updated_at = now()
         where id = ${req.params.id} and user_id = ${req.user.id}`;
       if (!res.count) return notFound(reply);
+      await rememberDefaultModel(req.user.id, body.data.answerModel);
     }
     const interview = await findOne(req.user.id, req.params.id);
     return interview ? { interview } : notFound(reply);
@@ -225,8 +239,8 @@ export default async function interviewRoutes(app: FastifyInstance) {
     if (!uuid.safeParse(req.params.id).success) return notFound(reply);
     if (await atLimit(req.user.id)) return limitReached(reply);
     const [copy] = await sql<{ id: string }[]>`
-      insert into public.interview_sessions (user_id, field, company, role, round_type, jd_text, instructions, notes)
-      select user_id, field, company, role, round_type, jd_text, instructions, notes
+      insert into public.interview_sessions (user_id, field, company, role, round_type, jd_text, instructions, answer_model, notes)
+      select user_id, field, company, role, round_type, jd_text, instructions, answer_model, notes
       from public.interview_sessions where id = ${req.params.id} and user_id = ${req.user.id}
       returning id`;
     if (!copy) return notFound(reply);
@@ -253,12 +267,13 @@ export default async function interviewRoutes(app: FastifyInstance) {
   app.put('/v1/interview', async (req, reply): Promise<{ interview: Interview } | void> => {
     const body = legacyBody.safeParse(req.body);
     if (!body.success) return badRequest(reply, body.error);
-    const { field, company, role, roundType, jobDescription, instructions } = body.data;
+    const { field, company, role, roundType, jobDescription, instructions, answerModel } = body.data;
     await ensureUser(req);
     const [updated] = await sql<{ id: string }[]>`
       update public.interview_sessions
       set field = ${field}, company = ${company}, role = ${role}, round_type = ${roundType},
-          jd_text = ${jobDescription}, instructions = ${instructions}, updated_at = now()
+          jd_text = ${jobDescription}, instructions = ${instructions},
+          answer_model = coalesce(${answerModel ?? null}::text, answer_model), updated_at = now()
       where id = (
         select id from public.interview_sessions where user_id = ${req.user.id} order by active_at desc limit 1
       )
@@ -267,10 +282,11 @@ export default async function interviewRoutes(app: FastifyInstance) {
       updated?.id ??
       (
         await sql<{ id: string }[]>`
-          insert into public.interview_sessions (user_id, field, company, role, round_type, jd_text, instructions)
-          values (${req.user.id}, ${field}, ${company}, ${role}, ${roundType}, ${jobDescription}, ${instructions})
+          insert into public.interview_sessions (user_id, field, company, role, round_type, jd_text, instructions, answer_model)
+          values (${req.user.id}, ${field}, ${company}, ${role}, ${roundType}, ${jobDescription}, ${instructions}, ${answerModel ?? ''})
           returning id`
       )[0].id;
+    await rememberDefaultModel(req.user.id, answerModel);
     return { interview: (await findOne(req.user.id, id))! };
   });
 }

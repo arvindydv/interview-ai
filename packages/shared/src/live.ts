@@ -57,14 +57,19 @@ export interface Usage {
 /** Server → client */
 export type ServerMessage =
   | { type: 'token'; turnId: string; tier: AnswerTier; delta: string }
-  | { type: 'done'; turnId: string; usage: Usage }
+  /** `model`: the model that actually wrote the answer (after any fallback). */
+  | { type: 'done'; turnId: string; usage: Usage; model?: string }
   | { type: 'error'; turnId?: string; code: string; message: string }
   | { type: 'status'; userId: string; sessionId: string; providers: Record<string, 'up' | 'degraded' | 'down'> }
   | { type: 'pong'; t: number; serverTime: number }
   /** Live transcript. `id` is stable for a speaking turn: partial updates replace the text until `final`. */
   | { type: 'transcript'; id: string; source: AudioSource; text: string; final: boolean }
-  /** The server heard a question and is answering it as `turnId` (auto-answer). */
-  | { type: 'question'; turnId: string; text: string }
+  /**
+   * The server heard a question and is answering it as `turnId` (auto-answer). `replaces`: the
+   * interviewer kept talking after a pause, so the answer to the first half (that turn) is dropped
+   * in favour of this one, which answers the whole question.
+   */
+  | { type: 'question'; turnId: string; text: string; replaces?: string }
   /** Free-trial balance: sent on connect and every few seconds while metered. Null = plan isn't metered. */
   | { type: 'trial'; trial: TrialBalance | null }
   /** Speech-to-text state per source. */

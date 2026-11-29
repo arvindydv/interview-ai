@@ -77,6 +77,11 @@ impl Api {
         self.send(auth, reqwest::Method::PUT, "/v1/interview", Some(interview)).await
     }
 
+    /// The answer models the user can pick, and their default.
+    pub async fn models(&self, auth: &Auth) -> Result<Value> {
+        self.send(auth, reqwest::Method::GET, "/v1/models", None).await
+    }
+
     /// Reports an AI-generated answer for review (Microsoft Store policy 11.16).
     pub async fn report_answer(&self, auth: &Auth, report: &Report) -> Result<Value> {
         self.send(

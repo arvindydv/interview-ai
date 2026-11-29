@@ -3,12 +3,12 @@ import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import Link from 'next/link';
 import { useParams, useRouter, useSearchParams } from 'next/navigation';
 import {
-  ArrowLeft, BriefcaseBusiness, CalendarClock, ClipboardPaste, Copy, FileText, Lock, MessageSquareText, MoreHorizontal,
+  ArrowLeft, BriefcaseBusiness, CalendarClock, Check, ClipboardPaste, Copy, Cpu, FileText, Lock, MessageSquareText, MoreHorizontal,
   Plus, Radio, Sparkles, Trash2, Wand2,
 } from 'lucide-react';
 import {
-  FIELDS, FIELD_EXAMPLES, INSTRUCTION_IDEAS, INTERVIEW_STAGES, PROFILE_LIMITS, ROUND_TYPES, type InterviewDetail,
-  type Interview, type InterviewStage, type Resume, type RoundType,
+  FIELDS, FIELD_EXAMPLES, INSTRUCTION_IDEAS, INTERVIEW_STAGES, PROFILE_LIMITS, ROUND_TYPES, type AnswerModelsResponse,
+  type InterviewDetail, type Interview, type InterviewStage, type Resume, type RoundType,
 } from '@parakeet/shared';
 import { ApiError, api } from '@/lib/api';
 import { useRequireSession } from '@/lib/useSession';
@@ -28,19 +28,21 @@ interface Draft {
   roundType: RoundType;
   jobDescription: string;
   instructions: string;
+  /** '' = the user's default model. */
+  answerModel: string;
   stage: InterviewStage;
   scheduledAt: string | null;
   notes: string;
 }
 
 const EMPTY: Draft = {
-  field: '', company: '', role: '', roundType: 'general', jobDescription: '', instructions: '', stage: 'preparing',
+  field: '', company: '', role: '', roundType: 'general', jobDescription: '', instructions: '', answerModel: '', stage: 'preparing',
   scheduledAt: null, notes: '',
 };
 
 const toDraft = (i: Interview): Draft => ({
   field: i.field, company: i.company, role: i.role, roundType: i.roundType, jobDescription: i.jobDescription,
-  instructions: i.instructions, stage: i.stage, scheduledAt: i.scheduledAt, notes: i.notes,
+  instructions: i.instructions, answerModel: i.answerModel ?? '', stage: i.stage, scheduledAt: i.scheduledAt, notes: i.notes,
 });
 
 const errorText = (e: unknown) => (e instanceof ApiError ? e.message : 'Something went wrong. Try again.');
@@ -338,7 +340,13 @@ function Editor() {
               <JobDescription value={draft.jobDescription} onChange={(v) => set('jobDescription', v)} />
             </Section>
 
-            <Section id="style" step={4} icon={Wand2} title="Answer style" text="How answers should sound. Friday follows this on every answer.">
+            <Section
+              id="style"
+              step={4}
+              icon={Wand2}
+              title="Interview brief"
+              text="More about you, projects and skills to highlight, topics to avoid, and how you like your answers. Used for every answer in this interview."
+            >
               <AnswerStyle value={draft.instructions} onChange={(v) => set('instructions', v)} />
             </Section>
 
@@ -395,6 +403,8 @@ function Editor() {
                 className="input resize-y leading-relaxed"
               />
             </Section>
+
+            <ModelSection step={7} value={draft.answerModel} onChange={(v) => set('answerModel', v)} />
 
             {isNew && (
               <div className="flex justify-end">
@@ -633,7 +643,8 @@ function JobDescription({ value, onChange }: { value: string; onChange: (v: stri
 function AnswerStyle({ value, onChange }: { value: string; onChange: (v: string) => void }) {
   const max = PROFILE_LIMITS.maxInstructionsChars;
   const lines = value.split('\n').map((l) => l.trim());
-  const ideas = INSTRUCTION_IDEAS.filter((idea) => !lines.includes(idea));
+  // Starters ending in ": " are filled in, so they count as used once a line starts with them.
+  const ideas = INSTRUCTION_IDEAS.filter((idea) => !lines.some((l) => l === idea.trim() || (idea.endsWith(': ') && l.startsWith(idea.trim()))));
   const add = (idea: string) => {
     const next = value.trim() ? `${value.trimEnd()}\n${idea}` : idea;
     if (next.length <= max) onChange(next);
@@ -644,15 +655,21 @@ function AnswerStyle({ value, onChange }: { value: string; onChange: (v: string)
         value={value}
         onChange={(e) => onChange(e.target.value)}
         maxLength={max}
-        rows={4}
-        placeholder={'e.g. Keep it short and simple.\nGive a one-line definition first, then a real example.'}
+        rows={8}
+        placeholder={
+          'e.g. Highlight my payments project at Acme: I built the refund service in Node.js.\n' +
+          "Emphasise PostgreSQL, Redis and system design. Don't bring up PHP.\n" +
+          'Keep answers short and simple, definition first, then a real example.'
+        }
         className="input resize-y text-sm leading-relaxed"
       />
-      <div className="mt-1.5 flex justify-end text-xs text-faint tabular-nums">
-        {value.length} / {max}
-      </div>
+      {value.length > max * 0.8 && (
+        <div className="mt-1.5 flex justify-end text-xs text-faint tabular-nums">
+          {value.length.toLocaleString()} / {max.toLocaleString()}
+        </div>
+      )}
       {ideas.length > 0 && (
-        <div className="mt-1 flex flex-wrap gap-1.5">
+        <div className="mt-2 flex flex-wrap gap-1.5">
           <span className="mr-1 flex items-center gap-1 text-xs text-faint">
             <Sparkles size={12} /> Ideas
           </span>
@@ -663,12 +680,65 @@ function AnswerStyle({ value, onChange }: { value: string; onChange: (v: string)
               onClick={() => add(idea)}
               className="inline-flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-muted ring-1 ring-line transition hover:bg-white/5 hover:text-fg"
             >
-              <Plus size={11} /> {idea}
+              <Plus size={11} /> {idea.replace(/:\s*$/, '…')}
             </button>
           ))}
         </div>
       )}
     </div>
+  );
+}
+
+const SPEED_LABEL = { fastest: 'Fastest', fast: 'Fast', balanced: 'Balanced', slower: 'Deepest' } as const;
+
+/**
+ * The model for this interview's answers; '' shows the user's default as picked. Only shown to plans
+ * the admin console has given the picker (and not at all while loading or if loading fails).
+ */
+function ModelSection({ step, value, onChange }: { step: number; value: string; onChange: (v: string) => void }) {
+  const [options, setOptions] = useState<AnswerModelsResponse | null>(null);
+  useEffect(() => {
+    api<AnswerModelsResponse>('/v1/models').then(setOptions, () => {});
+  }, []);
+  if (!options?.canPick) return null;
+  const selected = value || options.defaultModel;
+  return (
+    <Section
+      id="model"
+      step={step}
+      icon={Cpu}
+      title="Answer model"
+      text="Pick speed or depth for this interview. Your choice is remembered for new interviews."
+    >
+      <div role="radiogroup" className="grid gap-2 sm:grid-cols-2">
+        {options.models.map((m) => {
+          const active = m.id === selected;
+          return (
+            <button
+              key={m.id}
+              type="button"
+              role="radio"
+              aria-checked={active}
+              onClick={() => onChange(m.id)}
+              className={`flex items-start gap-3 rounded-xl px-3 py-2.5 text-left ring-1 transition ${
+                active ? 'bg-brand/10 ring-brand/40' : 'ring-line hover:bg-white/5'
+              }`}
+            >
+              <span className={`mt-0.5 grid size-4 shrink-0 place-items-center rounded-full ring-1 ${active ? 'bg-brand ring-brand' : 'ring-line'}`}>
+                {active && <Check size={10} className="text-white" />}
+              </span>
+              <span className="min-w-0">
+                <span className="flex items-center gap-2 text-sm font-medium">
+                  {m.label}
+                  <span className="rounded-full bg-white/5 px-1.5 py-px text-[10.5px] font-normal text-faint">{SPEED_LABEL[m.speed]}</span>
+                </span>
+                <span className="mt-0.5 block text-xs text-muted">{m.blurb}</span>
+              </span>
+            </button>
+          );
+        })}
+      </div>
+    </Section>
   );
 }
 

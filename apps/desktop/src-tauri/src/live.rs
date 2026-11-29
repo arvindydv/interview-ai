@@ -441,11 +441,12 @@ impl Live {
                 }
             }
             // A question the server heard and is answering on its own (auto-answer): label it like
-            // a question asked from this app.
+            // a question asked from this app. `replaces`: the answer to the first half of the same
+            // question, which the windows drop.
             Some("question") => {
                 let _ = app.emit(
                     "live:asked",
-                    json!({ "turnId": msg["turnId"], "text": msg["text"], "imageCount": 0, "auto": true }),
+                    json!({ "turnId": msg["turnId"], "text": msg["text"], "imageCount": 0, "auto": true, "replaces": msg["replaces"] }),
                 );
             }
             Some("done") | Some("error") => {

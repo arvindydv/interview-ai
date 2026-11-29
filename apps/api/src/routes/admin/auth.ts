@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import type { AdminSession, AppSettings, AuditEntry, Paged } from '@parakeet/shared';
+import { answerModelOption, type AdminSession, type AppSettings, type AuditEntry, type Paged } from '@parakeet/shared';
 import {
   adminConfigured, allowLoginAttempt, audit, checkAdminCredentials, issueAdminToken, requireAdmin,
 } from '../../lib/adminAuth.js';
@@ -16,6 +16,8 @@ const settingsBody = z
     dailyQuestionLimits: z.record(z.string().min(1).max(40), z.number().int().min(0).max(100_000)),
     fastModel: z.string().max(100).transform((s) => s.trim()),
     visionModel: z.string().max(100).transform((s) => s.trim()),
+    modelPickerPlans: z.array(z.string().trim().toLowerCase().min(1).max(40)).max(20),
+    answerModels: z.array(z.string().refine((id) => Boolean(answerModelOption(id)), 'Unknown answer model')).max(20),
   })
   .partial();
 

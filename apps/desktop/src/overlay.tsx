@@ -5,7 +5,7 @@ import {
   AudioLines, Blend, CircleDot, Camera, ChevronDown, ImagePlus, Loader2, ShieldAlert, ShieldCheck, ChevronLeft, ChevronRight, Copy, Check, EyeOff, Flag, LayoutDashboard, Maximize2,
   MessageSquare, Mic, MicOff, Minimize2, Move, MoreVertical, PanelBottomOpen, Play, Power, SendHorizontal, Sparkles, Square, Volume2, VolumeX, X, Zap,
 } from 'lucide-react';
-import type { ListenState } from '@parakeet/shared';
+import { answerModelLabel as modelLabel, type ListenState } from '@parakeet/shared';
 import '@fontsource-variable/inter';
 import { parakeet } from './bridge';
 import type { AudioSettings, LiveStatus, Protection, Screenshot, SourceStatus } from './types';
@@ -1102,7 +1102,7 @@ function Overlay() {
             )}
             {current?.ttftMs !== undefined && (
               <span
-                title="Time to first word"
+                title={current.model ? `Time to first word · answered by ${modelLabel(current.model)}` : 'Time to first word'}
                 className="ml-2 flex items-center gap-1 rounded-full bg-brand/10 px-2 py-0.5 text-[11px] font-medium whitespace-nowrap text-brand"
               >
                 <Zap size={11} /> {current.ttftMs < 1000 ? `${current.ttftMs} ms` : `${(current.ttftMs / 1000).toFixed(2)}s`}

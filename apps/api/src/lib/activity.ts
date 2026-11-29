@@ -86,3 +86,21 @@ export async function questionsToday(userId: string) {
     from public.users u where u.id = ${userId}`;
   return row ?? { plan: 'free', n: 0 };
 }
+
+/**
+ * The questions answered earlier in the same interview (the desktop app keeps its session id
+ * through reconnects), so a dropped connection doesn't wipe the interview's memory. Nothing comes
+ * back when history is off: those turns are stored without their text.
+ */
+export async function sessionTurns(userId: string, clientSessionId: string) {
+  const rows = await sql<{ turn_id: string; question: string; answer: string }[]>`
+    select t.turn_id, t.question, t.answer
+    from public.live_sessions s
+    join public.live_turns t on t.live_session_id = s.id
+    where s.user_id = ${userId} and s.client_session_id = ${clientSessionId.slice(0, 128)}
+      and s.connected_at > now() - interval '12 hours'
+      and t.status = 'done' and t.question <> '' and t.answer <> ''
+    order by t.created_at desc
+    limit 80`;
+  return rows.reverse().map((r) => ({ id: r.turn_id, question: r.question, answer: r.answer }));
+}
