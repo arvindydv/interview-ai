@@ -8,7 +8,7 @@ process.env.OPENROUTER_API_KEY = 'test-key';
 process.env.ANTHROPIC_API_KEY = '';
 process.env.LLM_FAST_MODEL = 'openai/gpt-oss-120b:nitro';
 process.env.LLM_FALLBACK_MODEL = '';
-const { streamAnswer, fallbackModel, needsThinking } = await import('../src/lib/llm.js');
+const { streamAnswer, fallbackModel, needsThinking, openRouterBody, answerModelId, availableAnswerModels, claudeHistory } = await import('../src/lib/llm.js');
 
 const sse = (text: string, model: string) =>
   new Response(
@@ -137,4 +137,104 @@ test('Claude through OpenRouter is pinned to Anthropic first, and a "@provider" 
   assert.deepEqual(bodies[0].reasoning, { enabled: false });
   assert.deepEqual(bodies[1].provider, { order: ['anthropic', 'claude-on-aws'], allow_fallbacks: true });
   assert.deepEqual(bodies[1].reasoning, { effort: 'low', exclude: true });
+});
+
+// ---- interview memory in the request ---------------------------------------------------------------
+
+const HISTORY = [
+  { user: '<question>\nTell me about a project you built.\n</question>', assistant: 'I built an order API with Node.js and PostgreSQL.' },
+  { user: '<question>\nHow big was the team?\n</question>', assistant: 'Three of us.' },
+];
+
+test('the interview so far is sent as earlier turns, cached up to the last answer', () => {
+  const body = openRouterBody('anthropic/claude-haiku-5.5', 'fast', false, 'ctx', [], '<question>\nWhy PostgreSQL?\n</question>', HISTORY);
+  const roles = body.messages.map((m: { role: string }) => m.role);
+  assert.deepEqual(roles, ['system', 'user', 'assistant', 'user', 'assistant', 'user']);
+  assert.equal(body.messages[2].content[0].text, 'I built an order API with Node.js and PostgreSQL.');
+  assert.equal(body.messages[2].content[0].cache_control, undefined);
+  assert.deepEqual(body.messages[4].content[0].cache_control, { type: 'ephemeral' });
+  assert.match(body.messages[5].content.at(-1).text, /Why PostgreSQL/);
+  // Models that cache on their own get no breakpoints.
+  const other = openRouterBody('openai/gpt-oss-120b:nitro', 'fast', false, 'ctx', [], 'q', HISTORY);
+  assert.equal(other.messages[4].content[0].cache_control, undefined);
+
+  // Same shape on the Claude API: three breakpoints in all (prompt, context, last answer), under the limit of four.
+  const claude = claudeHistory(HISTORY);
+  assert.deepEqual(claude.map((m) => m.role), ['user', 'assistant', 'user', 'assistant']);
+  assert.deepEqual((claude[3].content as { cache_control?: unknown }[])[0].cache_control, { type: 'ephemeral' });
+  assert.equal((claude[1].content as { cache_control?: unknown }[])[0].cache_control, undefined);
+});
+
+test('a follow-up is sent with the interview so far and the prepared message, not as a new question', async (t) => {
+  const bodies: any[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    bodies.push(body);
+    return sse('Because the data was relational.', body.model);
+  });
+  const prompt = '<since_last_answer>\nMe: We used Postgres.\n</since_last_answer>\n\n<question>\nWhy PostgreSQL instead of MongoDB?\n</question>';
+  await streamAnswer({ text: 'Why PostgreSQL instead of MongoDB?', prompt, history: HISTORY, signal: new AbortController().signal, onDelta: () => {} });
+  const messages = bodies[0].messages;
+  assert.equal(messages.length, 6);
+  assert.equal(messages.at(-1).content.at(-1).text, prompt);
+  assert.equal(messages[1].content, HISTORY[0].user);
+});
+
+test('the system prompt speaks as the candidate and never coaches', () => {
+  const body = openRouterBody('anthropic/claude-haiku-5.5', 'fast', false, undefined, [], 'q');
+  const system = body.messages[0].content[0].text as string;
+  assert.match(system, /^You are the candidate in a live job interview/);
+  assert.match(system, /never as a coach/);
+  assert.match(system, /<interview_brief>/);
+  assert.match(system, /<since_last_answer>/);
+  // The old assistant framing and coaching lines are gone.
+  assert.doesNotMatch(system, /interview assistant|suggest how to bridge|suggest a simple outline|answer_preferences|recent_conversation/);
+});
+
+// ---- picking the answer model -----------------------------------------------------------------------
+
+test('a picked model resolves to the configured provider, and unknown or unavailable picks use the default', () => {
+  // Only OpenRouter is configured in these tests.
+  assert.equal(answerModelId('claude-sonnet'), 'anthropic/claude-sonnet-5.5');
+  assert.equal(answerModelId('claude-opus'), 'anthropic/claude-opus-5.5');
+  assert.equal(answerModelId('gpt-oss'), 'openai/gpt-oss-120b:nitro');
+  assert.equal(answerModelId('auto'), null);
+  assert.equal(answerModelId(''), null);
+  assert.equal(answerModelId('not-a-model'), null);
+  assert.deepEqual(availableAnswerModels().map((m) => m.id), ['auto', 'claude-haiku', 'claude-sonnet', 'claude-opus', 'gpt-oss']);
+  // Opus falls back to Opus on another route, never to a weaker model.
+  assert.equal(fallbackModel('anthropic/claude-opus-5.5'), 'anthropic/claude-opus-5.5@claude-on-aws');
+});
+
+test('a picked model that normally starts in a few seconds is not swapped out by the hedge', async (t) => {
+  const models: string[] = [];
+  t.mock.method(globalThis, 'fetch', async (_url: string, init: RequestInit) => {
+    const model = JSON.parse(String(init.body)).model;
+    models.push(model);
+    // Sonnet's usual ~2.5 s start: slower than Haiku's hedge, well inside Sonnet's own.
+    return delayed(2_600, init.signal!, () => sse('Deep answer', model));
+  });
+  let text = '';
+  const usage = await streamAnswer({
+    text: 'How would you shard this table?',
+    signal: new AbortController().signal,
+    onDelta: (d) => (text += d),
+    models: { fast: 'anthropic/claude-sonnet-5.5' },
+  });
+  assert.deepEqual(models, ['anthropic/claude-sonnet-5.5']);
+  assert.equal(usage.model, 'anthropic/claude-sonnet-5.5');
+  assert.equal(text, 'Deep answer');
+});
+
+test('only plans the admin console allows can pick the model, and only from the models it offers', async () => {
+  const { modelsFor } = await import('../src/lib/llm.js');
+  const { DEFAULT_SETTINGS } = await import('@parakeet/shared');
+  const admin = { ...DEFAULT_SETTINGS, fastModel: 'anthropic/claude-haiku-5.5', modelPickerPlans: ['monthly'], answerModels: ['claude-sonnet'] };
+  assert.equal(modelsFor({ answerModel: 'claude-sonnet', plan: 'monthly' }, admin).fast, 'anthropic/claude-sonnet-5.5');
+  // Plan not given the picker.
+  assert.equal(modelsFor({ answerModel: 'claude-sonnet', plan: 'free' }, admin).fast, 'anthropic/claude-haiku-5.5');
+  // Model no longer offered.
+  assert.equal(modelsFor({ answerModel: 'claude-opus', plan: 'monthly' }, admin).fast, 'anthropic/claude-haiku-5.5');
+  // Nobody picks by default.
+  assert.equal(modelsFor({ answerModel: 'claude-sonnet', plan: 'monthly' }, { ...DEFAULT_SETTINGS, fastModel: 'x/y' }).fast, 'x/y');
 });

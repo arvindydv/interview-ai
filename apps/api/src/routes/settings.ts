@@ -1,6 +1,10 @@
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
-import { HISTORY_RETENTIONS, type AccountSettings, type DeviceInfo, type HistoryRetention } from '@parakeet/shared';
+import {
+  HISTORY_RETENTIONS, answerModelOption, canPickModel, modelOffered, type AccountSettings, type AnswerModelsResponse, type DeviceInfo, type HistoryRetention,
+} from '@parakeet/shared';
+import { availableAnswerModels } from '../lib/llm.js';
+import { getSettings } from '../lib/settings.js';
 import { requireAuth } from '../lib/auth.js';
 import { sql } from '../lib/db.js';
 import { historyQueue } from '../lib/queues.js';
@@ -13,6 +17,10 @@ const patchBody = z.object({
 });
 
 const uuid = z.uuid();
+
+const defaultModelBody = z.object({
+  model: z.string().refine((id) => Boolean(answerModelOption(id)), 'Unknown answer model'),
+});
 
 export default async function settingsRoutes(app: FastifyInstance) {
   app.addHook('preHandler', requireAuth);
@@ -39,6 +47,35 @@ export default async function settingsRoutes(app: FastifyInstance) {
       await historyQueue.add('history.purge', { userId: req.user.id }).catch((err) => req.log.error({ err }, 'failed to enqueue purge'));
     }
     return { historyRetention: body.data.historyRetention, devices: await devices(req.user.id) };
+  });
+
+  // The answer models the candidate can pick, and their default for new interviews. The admin
+  // console decides which plans get the picker and which models it offers.
+  app.get('/v1/models', async (req): Promise<AnswerModelsResponse> => {
+    const [[row], settings] = await Promise.all([
+      sql<{ answer_model: string; plan: string }[]>`
+        select answer_model, public.current_plan(plan, plan_expires_at) as plan from public.users where id = ${req.user.id}`,
+      getSettings(),
+    ]);
+    const canPick = canPickModel(settings, row?.plan ?? 'free');
+    const models = canPick ? availableAnswerModels().filter((m) => modelOffered(settings, m.id)) : [];
+    const saved = row?.answer_model ?? '';
+    return { canPick, models, defaultModel: models.some((m) => m.id === saved) ? saved : 'auto' };
+  });
+
+  app.put('/v1/models/default', async (req, reply): Promise<{ defaultModel: string } | void> => {
+    const body = defaultModelBody.safeParse(req.body);
+    if (!body.success) return reply.code(400).send({ error: 'bad_request', message: 'Unknown answer model' });
+    const [[row], settings] = await Promise.all([
+      sql<{ plan: string }[]>`select public.current_plan(plan, plan_expires_at) as plan from public.users where id = ${req.user.id}`,
+      getSettings(),
+    ]);
+    if (!canPickModel(settings, row?.plan ?? 'free') || !modelOffered(settings, body.data.model)) {
+      return reply.code(403).send({ error: 'not_allowed', message: "Model choice isn't available on your plan." });
+    }
+    await ensureUser(req);
+    await sql`update public.users set answer_model = ${body.data.model} where id = ${req.user.id}`;
+    return { defaultModel: body.data.model };
   });
 
   // Forgets a desktop install; it registers again the next time it signs in.

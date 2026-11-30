@@ -21,6 +21,13 @@ export interface AppSettings {
   /** Override LLM_FAST_MODEL / LLM_VISION_MODEL without a redeploy. Empty = use env. */
   fastModel: string;
   visionModel: string;
+  /**
+   * Plans whose users see the answer-model picker (e.g. ["monthly", "yearly"]). Empty = nobody: every
+   * answer uses the recommended model and any earlier pick is ignored.
+   */
+  modelPickerPlans: string[];
+  /** ANSWER_MODELS ids offered in the picker ("auto" is always offered). Empty = every available model. */
+  answerModels: string[];
 }
 
 export const DEFAULT_SETTINGS: AppSettings = {
@@ -29,6 +36,8 @@ export const DEFAULT_SETTINGS: AppSettings = {
   dailyQuestionLimits: { free: 0 },
   fastModel: '',
   visionModel: '',
+  modelPickerPlans: [],
+  answerModels: [],
 };
 
 export interface DayPoint {

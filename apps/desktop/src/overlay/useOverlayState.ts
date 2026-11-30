@@ -11,6 +11,8 @@ export interface OverlayAnswer {
   text: string;
   done: boolean;
   ttftMs?: number;
+  /** The model that wrote the answer. */
+  model?: string;
   error?: string;
 }
 
@@ -89,7 +91,7 @@ export function useOverlayState() {
       });
     };
 
-    const offAsked = parakeet.live.onAsked(({ turnId, text, imageCount, auto }) => {
+    const offAsked = parakeet.live.onAsked(({ turnId, text, imageCount, auto, replaces }) => {
       questions.current.set(turnId, text);
       const label = text || `${imageCount} screenshot${imageCount === 1 ? '' : 's'}`;
       // Heard questions are already in the transcript; typed ones (and screenshots) are added to it.
@@ -100,11 +102,15 @@ export function useOverlayState() {
       );
       // A new question always jumps the view to its answer.
       jumpTo.current = turnId;
-      setAnswers((list) =>
-        list.some((a) => a.turnId === turnId)
-          ? list.map((a) => (a.turnId === turnId ? { ...a, question: text, imageCount } : a))
-          : [...list, { turnId, question: text, imageCount, text: '', done: false }].slice(-MAX_ANSWERS),
-      );
+      // The interviewer carried on after a pause: the answer to the first half goes, this one
+      // answers the whole question.
+      if (replaces) pending.current.delete(replaces);
+      setAnswers((list) => {
+        const kept = replaces ? list.filter((a) => a.turnId !== replaces) : list;
+        return kept.some((a) => a.turnId === turnId)
+          ? kept.map((a) => (a.turnId === turnId ? { ...a, question: text, imageCount } : a))
+          : [...kept, { turnId, question: text, imageCount, text: '', done: false }].slice(-MAX_ANSWERS);
+      });
     });
 
     const offMsg = parakeet.live.onMessage((m) => {
@@ -114,7 +120,7 @@ export function useOverlayState() {
         frame.current ??= requestAnimationFrame(flush);
       } else if (m.type === 'done') {
         flush();
-        setAnswers((list) => list.map((a) => (a.turnId === m.turnId ? { ...a, done: true } : a)));
+        setAnswers((list) => list.map((a) => (a.turnId === m.turnId ? { ...a, done: true, model: m.model } : a)));
       } else if (m.type === 'error' && m.turnId) {
         setAnswers((list) => list.map((a) => (a.turnId === m.turnId ? { ...a, done: true, error: m.message } : a)));
       } else if (m.type === 'transcript') {

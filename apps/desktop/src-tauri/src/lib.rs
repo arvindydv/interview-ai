@@ -114,6 +114,11 @@ async fn profile_interview_save(auth: State<'_, Auth>, api: State<'_, Api>, inte
     api.save_interview(&auth, interview).await.map_err(err)
 }
 
+#[tauri::command]
+async fn profile_models(auth: State<'_, Auth>, api: State<'_, Api>) -> CmdResult<Value> {
+    api.models(&auth).await.map_err(err)
+}
+
 /// Reports an AI-generated answer for review (Microsoft Store policy 11.16).
 #[tauri::command]
 async fn report_answer(
@@ -508,6 +513,7 @@ pub fn run() {
             profile_resume_delete,
             profile_interview,
             profile_interview_save,
+            profile_models,
             report_answer,
             live_connect,
             live_disconnect,

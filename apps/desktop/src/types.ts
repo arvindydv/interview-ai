@@ -1,6 +1,6 @@
 // Contract between the Rust backend (via src/bridge.ts) and the React windows.
 import type {
-  HealthReport, Interview, InterviewInput, Me, ReportInput, ReportReceipt, Resume, ResumeUpload, ServerMessage,
+  AnswerModelsResponse, HealthReport, Interview, InterviewInput, Me, ReportInput, ReportReceipt, Resume, ResumeUpload, ServerMessage,
 } from '@parakeet/shared';
 
 export type LiveState = 'disconnected' | 'connecting' | 'connected' | 'reconnecting';
@@ -71,6 +71,8 @@ export interface ParakeetApi {
     deleteResume(): Promise<void>;
     interview(): Promise<Interview | null>;
     saveInterview(input: InterviewInput): Promise<Interview>;
+    /** The answer models this account can pick, and its default. */
+    models(): Promise<AnswerModelsResponse>;
   };
   /** Reporting AI-generated answers for review. */
   reports: {
@@ -86,7 +88,8 @@ export interface ParakeetApi {
     onStatus(cb: (s: LiveStatus) => void): () => void;
     onMessage(cb: (m: LiveEvent) => void): () => void;
     /** A question was sent (from any window), or heard and auto-answered (`auto`); carries its text. */
-    onAsked(cb: (q: { turnId: string; text: string; imageCount: number; auto?: boolean }) => void): () => void;
+    /** `replaces`: an earlier auto-answer (to half of this same question) that this one supersedes. */
+    onAsked(cb: (q: { turnId: string; text: string; imageCount: number; auto?: boolean; replaces?: string | null }) => void): () => void;
   };
   /** Live audio capture, running while the live session is. */
   audio: {

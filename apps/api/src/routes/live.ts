@@ -1,16 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import type { FastifyInstance } from 'fastify';
 import {
-  DEFAULT_SETTINGS, IMAGE_LIMITS, parseMessage, type ClientMessage, type ImageAttachment, type ServerMessage,
+  DEFAULT_SETTINGS, IMAGE_LIMITS, canPickModel, parseMessage, type ClientMessage, type ImageAttachment, type ServerMessage,
 } from '@parakeet/shared';
-import { appendTranscript, closeLiveSession, openLiveSession, questionsToday, recordTurn, type TurnRecord } from '../lib/activity.js';
+import {
+  appendTranscript, closeLiveSession, openLiveSession, questionsToday, recordTurn, sessionTurns, type TurnRecord,
+} from '../lib/activity.js';
 import { requestDebrief } from '../lib/debrief.js';
 import { requireAuth } from '../lib/auth.js';
 import { loadInterviewContext, type InterviewContext } from '../lib/context.js';
-import { Conversation, Listener, type AnswerHandle } from '../lib/listen.js';
+import { Listener, type AnswerHandle } from '../lib/listen.js';
+import { InterviewMemory, type PreparedQuestion } from '../lib/memory.js';
 import { publishLive } from '../lib/liveEvents.js';
 import { trackConnection } from '../lib/liveRegistry.js';
-import { LlmError, llmConfigured, streamAnswer, warmAnswerCache } from '../lib/llm.js';
+import { LlmError, llmConfigured, modelsFor, streamAnswer, warmAnswerCache } from '../lib/llm.js';
 import { getSettings } from '../lib/settings.js';
 import { warmConnections } from '../lib/warm.js';
 import { sttConfigured } from '../lib/stt.js';
@@ -94,11 +97,12 @@ function validateImages(images: unknown): string | null {
 
 type AskMessage = Extract<ClientMessage, { type: 'ask' }>;
 
+
 /** Answers one turn with the LLM, or with the labelled sample when no credentials are configured. */
 async function answerTurn(
   userId: string,
   msg: AskMessage,
-  history: string,
+  prepared: PreparedQuestion,
   send: (m: ServerMessage) => void,
   signal: AbortSignal,
   log: FastifyInstance['log'],
@@ -162,17 +166,21 @@ async function answerTurn(
   try {
     const usage = await streamAnswer({
       text: msg.text,
+      prompt: prepared.prompt,
       images,
-      context: context?.text,
-      history,
+      context: context?.text || undefined,
+      history: prepared.history,
       signal,
-      models: { fast: settings.fastModel, vision: settings.visionModel },
+      models: modelsFor(context, settings),
       onFallback: (info) => log.warn({ turnId: msg.turnId, ...info }, 'answer model failed before answering; using the fallback'),
       onDelta: (delta, tier) => send({ type: 'token', turnId: msg.turnId, tier, delta }),
     });
     turn.model = usage.model;
-    log.info({ turnId: msg.turnId, model: usage.model, images: images.length, context: Boolean(context), history: Boolean(history), usage }, 'answer complete');
-    send({ type: 'done', turnId: msg.turnId, usage: { tokensIn: usage.tokensIn, tokensOut: usage.tokensOut } });
+    log.info(
+      { turnId: msg.turnId, model: usage.model, picked: context && canPickModel(settings, context.plan) ? context.answerModel || 'auto' : 'not allowed', images: images.length, context: Boolean(context), history: prepared.history.length, usage },
+      'answer complete',
+    );
+    send({ type: 'done', turnId: msg.turnId, usage: { tokensIn: usage.tokensIn, tokensOut: usage.tokensOut }, model: usage.model });
   } catch (err) {
     if (signal.aborted) return; // cancelled by the client: nothing to report
     if (err instanceof LlmError) {
@@ -188,7 +196,7 @@ async function answerTurn(
 async function answerTracked(
   userId: string,
   msg: AskMessage,
-  history: string,
+  prepared: PreparedQuestion,
   send: (m: ServerMessage) => void,
   signal: AbortSignal,
   log: FastifyInstance['log'],
@@ -216,7 +224,7 @@ async function answerTracked(
     send(m);
   };
   try {
-    await answerTurn(userId, msg, history, tracked, signal, log, turn, trialEnded);
+    await answerTurn(userId, msg, prepared, tracked, signal, log, turn, trialEnded);
   } catch (err) {
     log.error({ err, turnId: msg.turnId }, 'answer failed');
   }
@@ -246,12 +254,23 @@ export default async function liveRoutes(app: FastifyInstance) {
         req.log.error({ err }, 'failed to record live session');
         return null;
       });
+      // The interview's memory: every question and answer so far, for follow-ups and consistency.
       // Every finished line is also saved with the session, for the feedback after the interview.
-      const conversation = new Conversation((source, text) => {
+      const memory = new InterviewMemory((source, text) => {
         void liveSessionId
           .then((id) => (id ? appendTranscript(id, source, text) : undefined))
           .catch((err) => req.log.warn({ err }, 'failed to save a transcript line'));
       });
+      // The desktop app keeps its session id through reconnects: pick the interview up where it was.
+      // Questions wait for this (one indexed query, run while the client is still setting up).
+      const restored = sessionTurns(userId, sessionId)
+        .then((turns) => {
+          memory.restore(turns);
+          if (turns.length) req.log.info({ sessionId, turns: turns.length }, 'interview memory restored after a reconnect');
+        })
+        .catch((err) => req.log.warn({ err }, 'could not restore the interview memory'));
+      /** Answers replaced by a fuller one (the interviewer was still asking): never remembered. */
+      const superseded = new Set<string>();
 
       // Pre-warm the fast tier's prompt cache with this user's context, so the first question of
       // the interview starts from a cache hit and an open connection.
@@ -260,7 +279,7 @@ export default async function liveRoutes(app: FastifyInstance) {
       const warm = () => {
         lastAnswerAt = Date.now();
         void Promise.all([loadInterviewContext(req.user.id), getSettings()])
-          .then(([ctx, settings]) => warmAnswerCache(ctx?.text, { fast: settings.fastModel, vision: settings.visionModel }))
+          .then(([ctx, settings]) => warmAnswerCache(ctx?.text || undefined, modelsFor(ctx, settings)))
           .catch((err) => req.log.info({ err: (err as Error).message }, 'prompt cache warm-up failed'));
       };
       if (llmConfigured()) warm();
@@ -280,27 +299,42 @@ export default async function liveRoutes(app: FastifyInstance) {
         turns.set(msg.turnId, ctrl);
         let held: ServerMessage[] | null = opts.hold ? [] : null;
         const out = (m: ServerMessage) => (held ? held.push(m) : send(m));
-        const finished = answerTracked(req.user.id, msg, conversation.render(msg.text), out, ctrl.signal, req.log, () => meter.hasEnded).finally(() => {
-          if (turns.get(msg.turnId) === ctrl) turns.delete(msg.turnId);
-        });
+        const asked = msg.text.trim() || (msg.images?.length ? 'Solve the problem shown in the screenshot(s).' : 'Help me answer this.');
+        const finished = restored
+          .then(() => {
+            // Prepared from the memory as it is when the question is asked.
+            const prepared = memory.prepare(asked);
+            return answerTracked(req.user.id, msg, prepared, out, ctrl.signal, req.log, () => meter.hasEnded).then((turn) => ({ turn, prepared }));
+          })
+          .finally(() => {
+            if (turns.get(msg.turnId) === ctrl) turns.delete(msg.turnId);
+          });
         const record = () =>
           finished
-            .then(async (turn) => {
-              // Follow-ups ("why that approach?") are answered consistently with what was suggested.
-              if (turn.status === 'done' && !turn.imageCount) conversation.addAnswer(turn.question, turn.answer);
+            .then(async ({ turn, prepared }) => {
+              // Remembered for the rest of the interview, so follow-ups ("why that approach?") are
+              // answered consistently with what was said.
+              if (turn.status === 'done' && !superseded.has(turn.turnId)) memory.record(turn.turnId, prepared, turn.answer);
               turn.liveSessionId = await liveSessionId;
               await recordTurn(turn);
             })
             .catch((err) => req.log.error({ err, turnId: msg.turnId }, 'failed to record turn'));
-        const announce = () => opts.announce && send({ type: 'question', turnId: msg.turnId, text: msg.text });
+        const announce = (replaces?: string) =>
+          opts.announce && send({ type: 'question', turnId: msg.turnId, text: msg.text, ...(replaces ? { replaces } : {}) });
         if (!held) {
           announce();
           void record();
         }
         return {
-          release() {
+          turnId: msg.turnId,
+          release(o) {
             if (!held || ctrl.signal.aborted) return;
-            announce();
+            if (o?.replaces) {
+              // The earlier answer was for half of this question: drop it from the memory too.
+              superseded.add(o.replaces);
+              memory.forget(o.replaces);
+            }
+            announce(o?.replaces);
             const buffered = held;
             held = null;
             buffered.forEach(send);
@@ -315,9 +349,9 @@ export default async function liveRoutes(app: FastifyInstance) {
 
       const listener = new Listener({
         send,
-        conversation,
+        memory,
         log: req.log,
-        answer: (text, hold) => startAnswer({ type: 'ask', turnId: randomUUID(), text }, { announce: true, hold }),
+        answer: (text, { hold }) => startAnswer({ type: 'ask', turnId: randomUUID(), text }, { announce: true, hold }),
         // Questions often come minutes apart, long after idle HTTPS connections close. Reopening the
         // connection to the AI provider while the interviewer is still talking saves the handshake
         // (~0.7 s) on the answer.

@@ -1,12 +1,13 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
-  AlertCircle, ArrowRight, Award, Briefcase, Building2, Check, ChevronDown, FileText, FileUp, FolderGit2, GraduationCap, Info,
+  AlertCircle, ArrowRight, Award, Briefcase, Building2, Check, ChevronDown, Cpu, FileText, FileUp, FolderGit2, GraduationCap, Info,
   MessageSquareText, Plus, RefreshCw, Sparkles, Star, Trash2, UserRound,
 } from 'lucide-react';
 import {
-  FIELDS, FIELD_EXAMPLES, INSTRUCTION_IDEAS, PROFILE_LIMITS, ROUND_TYPES, SOFTWARE_FIELDS, type InterviewInput, type Resume,
-  type ResumeProfile,
+  FIELDS, FIELD_EXAMPLES, INSTRUCTION_IDEAS, PROFILE_LIMITS, ROUND_TYPES, SOFTWARE_FIELDS, type AnswerModelsResponse,
+  type InterviewInput, type Resume, type ResumeProfile,
 } from '@parakeet/shared';
+import { parakeet } from './bridge';
 import { Panel, Spinner } from './ui';
 import { RESUME_ACCEPT, type ContextStrength, type InterviewContextState } from './useInterviewContext';
 
@@ -371,7 +372,7 @@ function ResumeCard({ ctx, style }: { ctx: InterviewContextState; style?: React.
 
 // ---- interview ------------------------------------------------------------------------------------
 
-const EMPTY: InterviewInput = { field: '', company: '', role: '', roundType: 'general', jobDescription: '', instructions: '' };
+const EMPTY: InterviewInput = { field: '', company: '', role: '', roundType: 'general', jobDescription: '', instructions: '', answerModel: '' };
 const pick = (i: InterviewInput): InterviewInput => ({
   field: i.field ?? '',
   company: i.company,
@@ -380,6 +381,7 @@ const pick = (i: InterviewInput): InterviewInput => ({
   jobDescription: i.jobDescription,
   // Interviews saved before answer instructions existed don't have the key.
   instructions: i.instructions ?? '',
+  answerModel: i.answerModel ?? '',
 });
 
 const QUICK_FIELDS = 8;
@@ -580,27 +582,37 @@ function InstructionsCard({ form, style }: { form: InterviewDraft; style?: React
     const next = value.trim() ? `${value.trimEnd()}\n${idea}` : idea;
     if (next.length <= PROFILE_LIMITS.maxInstructionsChars) set('instructions', next);
   };
-  const ideas = INSTRUCTION_IDEAS.filter((idea) => !lines.includes(idea));
+  // Starters that end in ": " are filled in by the user, so they count as used once a line starts with them.
+  const ideas = INSTRUCTION_IDEAS.filter((idea) => !lines.some((l) => l === idea.trim() || (idea.endsWith(': ') && l.startsWith(idea.trim()))));
+  const nearLimit = value.length > PROFILE_LIMITS.maxInstructionsChars * 0.8;
 
   return (
-    <Panel title="How should Friday answer?" icon={MessageSquareText} className="rise-in" style={style}>
+    <Panel title="Interview brief" icon={MessageSquareText} className="rise-in" style={style}>
       <p className="-mt-1 mb-3 text-sm text-muted">
-        Tell Friday AI how you like your answers: length, tone, structure, anything to always or never do. Used for every
-        answer.
+        Anything Friday should know for this interview: more about you, projects and achievements to highlight, skills to
+        emphasise, topics to avoid, and how you like your answers. Write as much as you like. Used for every answer.
       </p>
       <label className="block">
         <span className="mb-1.5 flex items-baseline justify-between text-xs font-medium text-muted">
-          Your instructions
+          Your brief
           <span className="font-normal text-faint">
-            {value.length ? `${value.length} / ${PROFILE_LIMITS.maxInstructionsChars.toLocaleString()}` : 'Optional'}
+            {nearLimit
+              ? `${value.length.toLocaleString()} / ${PROFILE_LIMITS.maxInstructionsChars.toLocaleString()}`
+              : value.length
+                ? 'Saved with this interview'
+                : 'Optional'}
           </span>
         </span>
         <textarea
           value={value}
           maxLength={PROFILE_LIMITS.maxInstructionsChars}
           onChange={(e) => set('instructions', e.target.value)}
-          className="input min-h-28 resize-y leading-relaxed"
-          placeholder={'e.g. Keep it short and simple.\nGive a one-line definition first, then a real example.\nDon\'t use heavy technical words.'}
+          className="input min-h-44 resize-y leading-relaxed"
+          placeholder={
+            'e.g. Highlight my payments project at Acme: I built the refund service in Node.js and cut failed refunds a lot.\n' +
+            'Emphasise PostgreSQL, Redis and system design. Don\'t bring up PHP.\n' +
+            'Keep answers short and simple, definition first, then a real example.'
+          }
         />
       </label>
       {ideas.length > 0 && (
@@ -611,9 +623,71 @@ function InstructionsCard({ form, style }: { form: InterviewDraft; style?: React
               onClick={() => add(idea)}
               className="flex items-center gap-1 rounded-full px-2.5 py-1 text-xs text-muted ring-1 ring-line transition hover:bg-white/5 hover:text-fg"
             >
-              <Plus size={12} /> {idea}
+              <Plus size={12} /> {idea.replace(/:\s*$/, '…')}
             </button>
           ))}
+        </div>
+      )}
+    </Panel>
+  );
+}
+
+// ---- answer model ---------------------------------------------------------------------------------
+
+const SPEED_LABEL = { fastest: 'Fastest', fast: 'Fast', balanced: 'Balanced', slower: 'Deepest' } as const;
+
+/**
+ * Which model writes the answers for this interview. The pick also becomes the default for new ones.
+ * Shown only to plans the admin console has given the picker.
+ */
+function ModelCard({ form, style }: { form: InterviewDraft; style?: React.CSSProperties }) {
+  const { draft, set } = form;
+  const [options, setOptions] = useState<AnswerModelsResponse | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  useEffect(() => {
+    parakeet.profile.models().then(setOptions, (e) => setError(errorText(e)));
+  }, []);
+  const selected = draft.answerModel || options?.defaultModel || 'auto';
+  // The admin console decides which plans can pick a model; for the rest, the card isn't shown.
+  if (options && !options.canPick) return null;
+
+  return (
+    <Panel title="Answer model" icon={Cpu} className="rise-in" style={style}>
+      <p className="-mt-1 mb-3 text-sm text-muted">
+        Pick speed or depth for this interview. Your choice is remembered for the next ones, and you can switch any time.
+      </p>
+      {error && <p className="text-sm text-danger">Couldn't load the models: {error}</p>}
+      {!options && !error && <Spinner className="text-muted" />}
+      {options && (
+        <div role="radiogroup" className="space-y-1.5">
+          {options.models.map((m) => {
+            const active = m.id === selected;
+            return (
+              <button
+                key={m.id}
+                type="button"
+                role="radio"
+                aria-checked={active}
+                onClick={() => set('answerModel', m.id)}
+                className={`flex w-full items-start gap-3 rounded-lg px-3 py-2 text-left ring-1 transition ${
+                  active ? 'bg-brand/10 ring-brand/40' : 'ring-line hover:bg-white/5'
+                }`}
+              >
+                <span
+                  className={`mt-1 grid size-3.5 shrink-0 place-items-center rounded-full ring-1 ${active ? 'bg-brand ring-brand' : 'ring-line'}`}
+                >
+                  {active && <Check size={9} className="text-white" />}
+                </span>
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-2 text-sm font-medium">
+                    {m.label}
+                    <span className="rounded-full bg-white/5 px-1.5 py-px text-[10.5px] font-normal text-faint">{SPEED_LABEL[m.speed]}</span>
+                  </span>
+                  <span className="block text-xs text-muted">{m.blurb}</span>
+                </span>
+              </button>
+            );
+          })}
         </div>
       )}
     </Panel>
@@ -677,7 +751,10 @@ function PrepareForm({ ctx, onDone }: { ctx: InterviewContextState; onDone: () =
           <ResumeCard ctx={ctx} style={rise(2)} />
           <InstructionsCard form={form} style={rise(3)} />
         </div>
-        <InterviewCard form={form} style={rise(4)} />
+        <div className="space-y-5">
+          <InterviewCard form={form} style={rise(4)} />
+          <ModelCard form={form} style={rise(5)} />
+        </div>
       </div>
       <SaveBar form={form} onDone={onDone} />
     </>

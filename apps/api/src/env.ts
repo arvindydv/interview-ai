@@ -48,8 +48,13 @@ const schema = z.object({
    * Lower starts sooner; a speculative answer for a question that turns out unfinished is discarded.
    */
   DEEPGRAM_EAGER_EOT_THRESHOLD: z.coerce.number().min(0.3).max(0.9).default(0.4),
-  /** A turn ends after this much silence even if the model is unsure. */
-  DEEPGRAM_EOT_TIMEOUT_MS: z.coerce.number().int().min(500).max(10000).default(2000),
+  /**
+   * A turn ends after this much silence even if the model is unsure. Interviewers often stop for two
+   * seconds mid-question to think; 3 s lets them carry on without the question being cut in half. It
+   * costs little: a confident end of turn comes sooner, and a speculative answer is usually already
+   * streaming by then.
+   */
+  DEEPGRAM_EOT_TIMEOUT_MS: z.coerce.number().int().min(500).max(10000).default(3000),
   /**
    * Behind a reverse proxy (deploy/Caddyfile), how many hops to trust for the client IP
    * (X-Forwarded-For). 0 = use the socket address. Wrong here means every user shares one IP.
