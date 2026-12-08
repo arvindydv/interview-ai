@@ -111,6 +111,8 @@ test('only code-tracing and calculation questions think before answering', () =>
     'What is the time complexity of binary search?',
     'Calculate the EMI on a 5 lakh loan',
     'const x = () => 1; what does it return?',
+    'What does this function return for an empty array?',
+    'How many times does this loop run?',
   ]) assert.equal(needsThinking(q), true, q);
   for (const q of [
     'What is the event loop in Node.js?',
@@ -118,6 +120,9 @@ test('only code-tracing and calculation questions think before answering', () =>
     'Agar database slow ho jaye peak time pe toh aap kya karoge?',
     'Why did you use Redis instead of Postgres?',
     'Suppose your API becomes slow during a sale. What would you do?',
+    'How many people were on your team?',
+    'What did the logs show during the outage?',
+    'How do you handle product returns as a store manager?',
   ]) assert.equal(needsThinking(q), false, q);
 });
 

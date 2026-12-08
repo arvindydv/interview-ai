@@ -276,9 +276,10 @@ function openRouterRoute(model: string) {
  * 0.5 s (and the occasional multi-second spike) to every answer, but without it Claude Haiku got
  * "what does this code print / in what order does it run" questions wrong. So only questions that
  * trace code or work something out get it; everything else starts answering straight away.
+ * Kept narrow: "how many people were on your team?" or "what did the logs show?" don't need it.
  */
 export function needsThinking(question: string) {
-  return /\b(print(s|ed)?|output(s)?|logs?|logged|console\.log|in (what|which) order|order of execution|runs? first|executes? first|what (will|would|does) (this|the|it) (code|function|query|snippet)|returns?\b.*\?|dry run|trace|evaluate|calculate|compute|how many|time complexity|space complexity|big ?o)\b|```|=>|\w\([^)]*\)\s*[;{.]/i.test(
+  return /\b(print(s|ed)?|output(s)?|logged|console\.log|in (what|which) order|order of execution|runs? first|executes? first|what (will|would|does) (this|the|it) (code|function|query|snippet)|(what|which \w+) (will|would|does) (it|this|that|the (code|function|method|query|program)) return|dry run|trace|evaluate|calculate|compute|how many (times|iterations|calls|comparisons|swaps|nodes|bytes|rows|ways)|time complexity|space complexity|big ?o)\b|```|=>|\w\([^)]*\)\s*[;{.]/i.test(
     question,
   );
 }

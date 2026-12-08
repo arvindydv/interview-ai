@@ -198,12 +198,21 @@ export const CONTINUATION_MS = 4_000;
 /** An answer this recent is replaced, not kept, when the interviewer turns out to be still asking. */
 export const SUPERSEDE_MS = 20_000;
 
+/**
+ * Whether the final transcript asks the same thing as the one an answer was started for, so that
+ * answer can be shown instead of restarted. Only punctuation and case may differ: one word heard
+ * differently can change the question ("a process and a threat" vs "…a thread").
+ */
+export function sameQuestion(a: string, b: string) {
+  return normalize(a) === normalize(b);
+}
+
 export class Listener {
   private streams = new Map<AudioSource, FluxStream>();
   private states: Record<AudioSource, ListenState> = { interviewer: 'off', you: 'off' };
   private error: string | undefined;
   private autoAnswer = true;
-  private speculative: { id: string; text: string; handle: AnswerHandle } | null = null;
+  private speculative: { id: string; text: string; handle: AnswerHandle; at: number } | null = null;
   /** A turn that sounded unfinished, waiting SETTLE_MS for more before it is answered. */
   private settling: { timer: NodeJS.Timeout; handle: AnswerHandle | null } | null = null;
   /** The last answer started on its own, which a continuation of the same question replaces. */
@@ -304,21 +313,40 @@ export class Listener {
         return;
       case 'EagerEndOfTurn':
         if (text) this.deps.send({ type: 'transcript', id, source, text, final: false });
-        // A turn that ends mid-sentence isn't worth answering early: the interviewer is likely to carry on.
-        if (interviewer && this.autoAnswer && !looksUnfinished(text) && !needsMore(text)) {
-          const { question, asked } = this.compose(text);
-          if (!asked) return;
-          this.deps.log.debug({ id }, 'eager end of question: answering speculatively');
-          this.dropSpeculative();
-          this.speculative = { id, text: question, handle: this.deps.answer(question, { hold: true }) };
-        }
+        if (interviewer) this.speculate(id, text, 'eager end of turn');
         return;
+      case 'Update':
+        // Words added since an answer was started: it is for half a question, so drop it.
+        // The transcript so far already ends in a complete question ("…a process and a thread?"):
+        // start writing the answer now, hidden, so it is ready by the time the turn is confirmed over.
+        // A transcript that grows past it means they're still talking: that answer is dropped.
+        if (interviewer && this.speculative?.id === id && !sameQuestion(this.speculative.text, this.compose(text).question)) {
+          this.dropSpeculative();
+        }
+        if (interviewer && /[?？]\s*$/.test(text)) this.speculate(id, text, 'question mark');
+        break;
       case 'TurnResumed':
-        // They kept talking: the speculative answer was for half a question.
-        if (interviewer) this.dropSpeculative();
+        // Possibly still talking. The speculative answer stays (hidden) until their words actually
+        // change: the recogniser often resumes and then ends the turn on the very same words, and
+        // restarting would cost a whole first-word wait. Changed words drop it (Update, EndOfTurn).
         break;
     }
     if (text) this.deps.send({ type: 'transcript', id, source, text, final: false });
+  }
+
+  /**
+   * Starts answering a question that may be finished, held (never shown) until the end of the turn
+   * confirms it. Nothing is started for a turn that ends mid-sentence or only sets up a scenario:
+   * the interviewer is likely to carry on. An answer already started for the same words is kept.
+   */
+  private speculate(id: string, text: string, why: string) {
+    if (!this.autoAnswer || !text || looksUnfinished(text) || needsMore(text)) return;
+    const { question, asked } = this.compose(text);
+    if (!asked) return;
+    if (this.speculative?.id === id && sameQuestion(this.speculative.text, question)) return;
+    this.deps.log.debug({ id, why }, 'question may be finished: answering speculatively');
+    this.dropSpeculative();
+    this.speculative = { id, text: question, handle: this.deps.answer(question, { hold: true }), at: Date.now() };
   }
 
   /**
@@ -351,9 +379,12 @@ export class Listener {
     const holdMs = needsMore(text) || needsMore(question) || addedOn ? HOLD_MS : looksUnfinished(text) ? SETTLE_MS : 0;
 
     let handle: AnswerHandle | null = null;
-    if (spec && spec.id === id && normalize(spec.text) === normalize(question)) {
+    // When the answer started being written: its head start on the first word when shown.
+    let since = now;
+    if (spec && spec.id === id && sameQuestion(spec.text, question)) {
       this.deps.log.debug({ id }, 'question confirmed: showing the speculative answer');
       handle = spec.handle;
+      since = spec.at;
     } else {
       if (spec) this.deps.log.debug({ id, eager: spec.text, final: question }, 'question changed: restarting the answer');
       spec?.handle.cancel();
@@ -370,6 +401,9 @@ export class Listener {
       }
       h.release(replaced ? { replaces: replaced.turnId } : undefined);
       this.lastAuto = { turnId: h.turnId, at: Date.now(), handle: h };
+      // headStartMs: how long the answer had been written (hidden) when shown. The model needs about
+      // 0.9–1.2 s to its first word, so the larger this is, the sooner words appear after the question.
+      this.deps.log.info({ id, turnId: h.turnId, headStartMs: Date.now() - since, held: holdMs }, 'answer shown');
     };
     this.dropSettling();
     if (!holdMs) return show(handle);
