@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 process.env.SUPABASE_URL ??= 'http://127.0.0.1:54321';
 process.env.DATABASE_URL ??= 'postgresql://postgres:postgres@127.0.0.1:54322/postgres';
 process.env.REDIS_URL ??= 'redis://127.0.0.1:6380';
-const { Listener, QuestionBuffer, isQuestion, looksUnfinished, needsMore, isAcknowledgement, SETTLE_MS, HOLD_MS } = await import('../src/lib/listen.js');
+const { Listener, QuestionBuffer, isQuestion, looksUnfinished, needsMore, isAcknowledgement, sameQuestion, SETTLE_MS, HOLD_MS } = await import('../src/lib/listen.js');
 const { InterviewMemory } = await import('../src/lib/memory.js');
 
 test('questions and requests from the interviewer are answered automatically', () => {
@@ -155,6 +155,7 @@ test('a speculative answer is shown when the question is confirmed, and dropped 
   g.say('StartOfTurn', '');
   g.say('EagerEndOfTurn', 'How would you scale this?', 'interviewer', true);
   g.say('TurnResumed', 'How would you scale this', 'interviewer', true);
+  g.say('Update', 'How would you scale this for', 'interviewer', true);
   assert.deepEqual(g.events, ['start t1: How would you scale this?', 'cancel t1']);
 });
 
@@ -465,6 +466,73 @@ test('turn-taking: an early answer for a question the interviewer then extends i
     'start t1: How would you design a rate limiter?',
     'cancel t1',
     'start t2: How would you design a rate limiter for a public API?',
+    'show t2',
+  ]);
+});
+
+// ---- answer latency without answering early ---------------------------------------------------------
+
+test('latency: nothing is shown before the interviewer finishes, however long the end of turn takes', (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const h = harness();
+  h.say('StartOfTurn', '');
+  h.say('EagerEndOfTurn', 'What is a closure?', 'interviewer', true);
+  t.mock.timers.tick(5_000);
+  // Already being written (hidden), but not shown until the turn is confirmed over.
+  assert.deepEqual(h.events, ['start t1: What is a closure?']);
+  h.say('EndOfTurn', 'what is a closure', 'interviewer', true);
+  assert.deepEqual(h.events, ['start t1: What is a closure?', 'show t1']);
+});
+
+test('latency: only punctuation and case may differ for a started answer to be kept', () => {
+  assert.equal(sameQuestion('What would you do first', 'what would you do first?'), true);
+  // One word heard differently can be a different question: restart.
+  assert.equal(sameQuestion('What is the difference between a process and a threat?', 'What is the difference between a process and a thread?'), false);
+  const h = harness();
+  h.say('StartOfTurn', '');
+  h.say('EagerEndOfTurn', 'What is the difference between a process and a threat?', 'interviewer', true);
+  h.say('EndOfTurn', 'What is the difference between a process and a thread?', 'interviewer', true);
+  assert.deepEqual(h.events, [
+    'start t1: What is the difference between a process and a threat?',
+    'cancel t1',
+    'start t2: What is the difference between a process and a thread?',
+    'show t2',
+  ]);
+});
+
+test('latency: a resumed turn that ends on the same words keeps the answer already being written', () => {
+  const h = harness();
+  h.say('StartOfTurn', '');
+  h.say('EagerEndOfTurn', 'So what would you do first', 'interviewer', true);
+  h.say('TurnResumed', 'So what would you do first', 'interviewer', true);
+  h.say('Update', 'So what would you do first', 'interviewer', true);
+  h.say('EndOfTurn', 'So what would you do first?', 'interviewer', true);
+  assert.deepEqual(h.events, ['start t1: So what would you do first', 'show t1']);
+});
+
+test('latency: a transcript ending in a complete question starts the answer before the end of turn, shown only once it ends', () => {
+  const h = harness();
+  h.say('StartOfTurn', '');
+  h.say('Update', 'What is the difference between a process', 'interviewer', true);
+  h.say('Update', 'What is the difference between a process and a thread?', 'interviewer', true);
+  h.say('Update', 'What is the difference between a process and a thread?', 'interviewer', true);
+  h.say('EagerEndOfTurn', 'What is the difference between a process and a thread?', 'interviewer', true);
+  assert.deepEqual(h.events, ['start t1: What is the difference between a process and a thread?']);
+  h.say('EndOfTurn', 'What is the difference between a process and a thread?', 'interviewer', true);
+  assert.deepEqual(h.events, ['start t1: What is the difference between a process and a thread?', 'show t1']);
+});
+
+test('latency: an answer started on a question mark is dropped, never shown, when the interviewer goes on', () => {
+  const h = harness();
+  h.say('StartOfTurn', '');
+  h.say('Update', 'Why did you pick Kafka?', 'interviewer', true);
+  h.say('Update', 'Why did you pick Kafka? And not RabbitMQ for the order', 'interviewer', true);
+  h.say('Update', 'Why did you pick Kafka? And not RabbitMQ for the order events?', 'interviewer', true);
+  h.say('EndOfTurn', 'Why did you pick Kafka? And not RabbitMQ for the order events?', 'interviewer', true);
+  assert.deepEqual(h.events, [
+    'start t1: Why did you pick Kafka?',
+    'cancel t1',
+    'start t2: Why did you pick Kafka? And not RabbitMQ for the order events?',
     'show t2',
   ]);
 });

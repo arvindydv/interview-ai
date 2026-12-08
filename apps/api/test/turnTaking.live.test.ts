@@ -94,7 +94,8 @@ async function run(script: Part[]) {
   const replaced = new Set(shown.map((e) => e.replaces).filter(Boolean));
   const final = shown.filter((e) => !replaced.has(e.turnId)).map((e) => ({ at: e.at, text: started.get(e.turnId!)! }));
   const log = events.map((e) => `${(e.at / 1000).toFixed(2)}s ${e.what}${e.turnId ? ` ${e.turnId}` : ''}${e.replaces ? ` (replaces ${e.replaces})` : ''}${e.text ? `: ${e.text}` : ''}`).join('\n');
-  return { spoken, shown, final, log };
+  const starts = new Map(events.filter((e) => e.what === 'start').map((e) => [e.turnId!, e.at]));
+  return { spoken, shown, final, log, starts };
 }
 
 const CASES: { name: string; script: Part[]; mustInclude: RegExp[] }[] = [
@@ -139,7 +140,11 @@ for (const c of CASES) {
     for (const s of r.shown) assert.ok(s.at >= lastSpeech.start, `an answer was shown at ${(s.at / 1000).toFixed(2)}s, before the interviewer finished:\n${r.log}`);
     // And shown promptly once they finished.
     const wait = r.final[0].at - lastSpeech.end;
-    console.log(`answer shown ${(wait / 1000).toFixed(2)} s after the interviewer stopped`);
+    // The answer was already being written for this long when it was shown (the model needs ~0.9–1.2 s
+    // to its first word, so a head start that long means the first words appear the moment it is shown).
+    const finalId = r.shown.find((e) => e.at === r.final[0].at)!.turnId;
+    const lead = r.final[0].at - r.starts.get(finalId!)!;
+    console.log(`answer shown ${(wait / 1000).toFixed(2)} s after the interviewer stopped, ${(lead / 1000).toFixed(2)} s after it was started`);
     assert.ok(wait < 4_000, `took ${wait} ms after the question ended:\n${r.log}`);
   });
 }
