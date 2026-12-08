@@ -5,6 +5,11 @@
 html, body, #root { height: 100%; }
 body { margin: 0; }
 
+/* Stealth: the pointer never changes shape (I-beam over text or inputs, hand over buttons, move and
+   resize arrows). Screen sharing draws the pointer even over our hidden windows, so a changing
+   pointer would show the interviewer that something is there. See src/stealth.ts. */
+*, *::before, *::after { cursor: default !important; }
+
 /* Main window: standby orb ripples and popover entrance */
 @keyframes ripple {
   from { transform: scale(0.7); opacity: 0.6; }

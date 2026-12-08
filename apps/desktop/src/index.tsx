@@ -6,6 +6,7 @@ import { parakeet as p } from './bridge';
 import { Home } from './home';
 import { SignIn } from './signin';
 import './styles.css';
+import './stealth';
 
 function App() {
   const [auth, setAuth] = useState<AuthState | null>(null);
