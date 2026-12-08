@@ -81,7 +81,7 @@ export function ReportForm({ answer, onClose }: { answer: ReportableAnswer; onCl
             {REPORT_REASONS.map((r, i) => (
               <label
                 key={r}
-                className={`flex cursor-pointer items-start gap-2.5 rounded-lg px-3 py-2 ring-1 transition ${
+                className={`flex items-start gap-2.5 rounded-lg px-3 py-2 ring-1 transition ${
                   reason === r ? 'bg-danger/10 ring-danger/40' : 'bg-white/[0.03] ring-line hover:bg-white/[0.06]'
                 }`}
               >

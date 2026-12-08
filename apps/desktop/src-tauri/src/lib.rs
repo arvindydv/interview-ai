@@ -297,6 +297,14 @@ fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
         .content_protected(true)
         .focused(false)
         .visible(false);
+    // No OS resize edges: hovering one shows a resize-arrow pointer, and screen sharing captures the
+    // pointer even though the window is hidden. The overlay resizes itself from its corner grip
+    // instead (overlay.tsx, resizeFromCorner). Linux can't hide the window from capture anyway, and
+    // GTK sizes non-resizable windows differently, so it keeps its edges.
+    #[cfg(not(target_os = "linux"))]
+    {
+        builder = builder.resizable(false);
+    }
     if let Some(monitor) = app.primary_monitor()? {
         let scale = monitor.scale_factor();
         let size = monitor.size().to_logical::<f64>(scale);

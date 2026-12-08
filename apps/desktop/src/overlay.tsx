@@ -16,6 +16,7 @@ import { ReportForm } from './reportForm';
 import { useOverlayState, type OverlayAnswer } from './overlay/useOverlayState';
 import { clock, useElapsed, useMe, useTrial, type TrialState } from './useSession';
 import './styles.css';
+import './stealth';
 import './overlay/overlay.css';
 
 const isMac = parakeet.platform === 'darwin';
@@ -57,6 +58,43 @@ function applyOpacity(value: number) {
 /** Matches IMAGE_LIMITS.maxImages in packages/shared (multi-screenshot context, spec D4). */
 const MAX_SHOTS = 6;
 const appWindow = getCurrentWindow();
+
+/**
+ * Resizes the overlay from its corner grip by following the pointer, instead of handing the drag to
+ * the OS. An OS resize shows a resize-arrow pointer, which screen sharing captures even though the
+ * window itself is hidden; the overlay is also created non-resizable (no resize edges) for the same
+ * reason. The pointer stays the plain arrow throughout.
+ */
+function resizeFromCorner(e: React.PointerEvent<HTMLElement>) {
+  if (e.button !== 0) return;
+  e.preventDefault();
+  const grip = e.currentTarget;
+  grip.setPointerCapture(e.pointerId);
+  const start = { x: e.screenX, y: e.screenY, width: window.innerWidth, height: window.innerHeight };
+  let frame = 0;
+  let next: { x: number; y: number } | null = null;
+  const apply = () => {
+    frame = 0;
+    if (!next) return;
+    const width = Math.max(MIN_WIDTH, start.width + next.x - start.x);
+    const height = Math.max(MIN_HEIGHT, start.height + next.y - start.y);
+    void appWindow.setSize(new LogicalSize(width, height));
+  };
+  const move = (m: PointerEvent) => {
+    next = { x: m.screenX, y: m.screenY };
+    frame ||= requestAnimationFrame(apply);
+  };
+  const end = () => {
+    grip.removeEventListener('pointermove', move);
+    grip.removeEventListener('pointerup', end);
+    grip.removeEventListener('pointercancel', end);
+    if (frame) cancelAnimationFrame(frame);
+    apply();
+  };
+  grip.addEventListener('pointermove', move);
+  grip.addEventListener('pointerup', end);
+  grip.addEventListener('pointercancel', end);
+}
 
 // ---- small building blocks ------------------------------------------------------------------------
 
@@ -137,9 +175,7 @@ function IconButton({
       aria-label={title}
       onClick={onClick}
       {...(dragRegion ? { 'data-tauri-drag-region': true } : {})}
-      className={`grid size-9 place-items-center rounded-xl text-muted transition hover:bg-white/[0.08] hover:text-fg ${
-        dragRegion ? 'cursor-move' : ''
-      }`}
+      className={`grid size-9 place-items-center rounded-xl text-muted transition hover:bg-white/[0.08] hover:text-fg`}
     >
       {children}
     </button>
@@ -392,7 +428,7 @@ function Bubble({ live, unread, onOpen }: { live: boolean; unread: number; onOpe
       }}
       title={title}
       aria-label={title}
-      className={`relative grid h-screen w-screen cursor-grab place-items-center rounded-full border bg-[#f1f3f4] outline-none select-none hover:bg-[#e8eaed] active:cursor-grabbing ${
+      className={`relative grid h-screen w-screen place-items-center rounded-full border bg-[#f1f3f4] outline-none select-none hover:bg-[#e8eaed] ${
         unread ? 'border-2 border-[#22d3ee]' : 'border-black/[0.06]'
       }`}
     >
@@ -1214,11 +1250,8 @@ function Overlay() {
           )}
           {/* resize grip */}
           <button
-            onMouseDown={(e) => {
-              e.preventDefault();
-              void appWindow.startResizeDragging('SouthEast');
-            }}
-            className="absolute right-1 bottom-1 grid size-7 cursor-se-resize place-items-center rounded-md text-faint hover:text-fg"
+            onPointerDown={resizeFromCorner}
+            className="absolute right-1 bottom-1 grid size-7 place-items-center rounded-md text-faint hover:text-fg"
             title="Resize"
           >
             <Maximize2 size={13} className="rotate-90" />

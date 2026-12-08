@@ -48,7 +48,7 @@
 
 /* Opacity slider in the ⋮ menu */
 .pk-range { -webkit-appearance: none; appearance: none; height: 4px; border-radius: 999px; outline: none;
-  background: linear-gradient(90deg, var(--color-brand), var(--color-brand-2)); cursor: pointer; }
+  background: linear-gradient(90deg, var(--color-brand), var(--color-brand-2)); }
 .pk-range::-webkit-slider-thumb { -webkit-appearance: none; appearance: none; width: 16px; height: 16px; border-radius: 50%;
   background: #fff; border: 3px solid var(--color-brand); box-shadow: 0 1px 4px rgb(0 0 0 / 0.5); }
 .pk-range::-moz-range-thumb { width: 12px; height: 12px; border-radius: 50%; background: #fff; border: 3px solid var(--color-brand); }
