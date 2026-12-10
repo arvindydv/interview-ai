@@ -61,6 +61,9 @@ cpal = "0.18.2"
 [target.'cfg(target_os = "windows")'.dependencies]
 # MachineGuid for the once-per-computer free trial (src/machine.rs).
 winreg = "0.56.0"
+# Showing, hiding and focusing the overlay without it stealing focus (src/lib.rs, win_style). The
+# version Tauri already builds with.
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # async-io (not tokio): enabling zbus's tokio mode breaks the keyring's blocking D-Bus calls inside
@@ -68,3 +71,7 @@ winreg = "0.56.0"
 ashpd = { version = "0.13.13", default-features = false, features = ["async-io", "screenshot", "screencast"] }
 # Clears close-on-exec on the screencast PipeWire fd handed to gst-launch.
 rustix = { version = "1.1.5", default-features = false, features = ["std"] }
+# The versions Tauri already builds with. Giving a window the keyboard needs the X server's current
+# time and the window's map event (src/lib.rs, focus_window).
+gtk = "0.18"
+gdkx11 = "0.18"
