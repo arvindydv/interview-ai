@@ -31,6 +31,119 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+// ---- non-activating overlay window ---------------------------------------------------------------
+//
+// The overlay must never take focus away from the browser or meeting app. Otherwise the page sees
+// a `blur` event and tab-switch detection fires. On Windows the default `ShowWindow(SW_SHOW)`
+// activates the window even when `.focused(false)` was set at build time; the fix is the
+// `WS_EX_NOACTIVATE` extended style plus `SW_SHOWNOACTIVATE`. `WS_EX_TOOLWINDOW` also hides the
+// window from the Alt+Tab switcher. Both styles are lost across hide/show cycles on Windows and
+// GTK, so they are re-applied before every show (and again after).
+//
+// Note on tao 0.37.1+: `WebviewWindowBuilder::with_focused(false)` followed by `show()` will now
+// focus the window on some platforms. `set_focusable(false)` (macOS/Linux) is the counter.
+//
+// Windows: showing the overlay with `ShowWindow` directly goes behind tao's back. tao keeps its own
+// record of each window and still has the overlay down as hidden, so for the overlay its `hide()`
+// and `set_focus()` do nothing, and any tao setter that changes a window flag (`set_focusable`,
+// `set_resizable`, `set_decorations`, ...) rewrites the window styles from that record and drops
+// `WS_VISIBLE`. So the overlay is also hidden and focused directly (`hide_overlay`,
+// `focus_overlay`), and none of those setters may be called on it on Windows.
+//
+// All of this is for the overlay only. The main window is an ordinary window the user types in.
+
+#[cfg(target_os = "windows")]
+mod win_style {
+    use std::ffi::c_void;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongPtrW, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+        GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER,
+        SW_HIDE, SW_SHOWNOACTIVATE, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    };
+
+    /// Add `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW` and force Windows to apply them immediately.
+    pub fn apply(hwnd: *mut c_void) {
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_style = style
+                | (WS_EX_NOACTIVATE as isize)
+                | (WS_EX_TOOLWINDOW as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            // Without SWP_FRAMECHANGED the extended style is sometimes not applied until the
+            // next activation, defeating the purpose.
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    /// Remove `WS_EX_NOACTIVATE` so `activate` can actually bring the window forward.
+    pub fn allow_activation(hwnd: *mut c_void) {
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+            let new_style = style & !(WS_EX_NOACTIVATE as isize);
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, new_style);
+            let _ = SetWindowPos(
+                hwnd,
+                std::ptr::null_mut(),
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+
+    pub fn show_without_activation(hwnd: *mut c_void) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        }
+    }
+
+    pub fn hide(hwnd: *mut c_void) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+
+    /// Makes the window the foreground window, so it gets the keyboard.
+    pub fn activate(hwnd: *mut c_void) {
+        unsafe {
+            let _ = SetForegroundWindow(hwnd);
+        }
+    }
+}
+
+/// Applies all platform-specific "don't steal focus, don't show in Alt+Tab" styles.
+#[cfg(target_os = "windows")]
+fn make_non_activating(w: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = w.hwnd() {
+        let ptr = hwnd.0 as *mut std::ffi::c_void;
+        win_style::apply(ptr);
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn make_non_activating(w: &tauri::WebviewWindow) {
+    // `ActivationPolicy::Accessory` (set in `run`) removes the app from Cmd+Tab and the Dock.
+    // `set_focusable(false)` prevents the window from ever becoming the "key window", which
+    // counteracts tao 0.37.1's `show()` behaviour of taking focus even with `.focused(false)`.
+    let _ = w.set_focusable(false);
+}
+
+#[cfg(target_os = "linux")]
+fn make_non_activating(w: &tauri::WebviewWindow) {
+    // `skip_taskbar` sets both `_NET_WM_STATE_SKIP_TASKBAR` and `_NET_WM_STATE_SKIP_PAGER`, so
+    // the overlay disappears from Alt+Tab. `set_focusable(false)` prevents tao 0.37.1's `show()`
+    // from granting the keyboard on X11.
+    let _ = w.set_skip_taskbar(true);
+    let _ = w.set_focusable(false);
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
+fn make_non_activating(_w: &tauri::WebviewWindow) {}
+
 // ---- commands (called from src/bridge.ts) -------------------------------------------------------
 
 #[tauri::command]
@@ -47,7 +160,7 @@ async fn auth_sign_in(app: AppHandle, auth: State<'_, Auth>, api: State<'_, Api>
         .map_err(err)?;
     if let Some(main) = app.get_webview_window("main") {
         let _ = main.unminimize();
-        let _ = main.set_focus();
+        focus_window(&main);
     }
     if let Err(e) = api.register_device(&auth, &app.package_info().version.to_string()).await {
         log::warn!("device registration failed: {e}");
@@ -68,8 +181,6 @@ async fn auth_sign_out(app: AppHandle, auth: State<'_, Auth>, api: State<'_, Api
 
 #[tauri::command]
 async fn api_me(app: AppHandle, auth: State<'_, Auth>, api: State<'_, Api>) -> CmdResult<Value> {
-    // Register this computer once per run before reading the account, so a session restored from the
-    // keychain also claims the free trial (granted at registration) and the balance shown includes it.
     if !api.is_registered() {
         if let Err(e) = api.register_device(&auth, &app.package_info().version.to_string()).await {
             log::warn!("device registration failed: {e}");
@@ -119,7 +230,6 @@ async fn profile_models(auth: State<'_, Auth>, api: State<'_, Api>) -> CmdResult
     api.models(&auth).await.map_err(err)
 }
 
-/// Reports an AI-generated answer for review (Microsoft Store policy 11.16).
 #[tauri::command]
 async fn report_answer(
     auth: State<'_, Auth>,
@@ -147,14 +257,12 @@ fn live_ask(
     text: String,
     image_ids: Option<Vec<String>>,
 ) -> CmdResult<String> {
+    // Auto-answer / button path: show overlay without stealing focus.
     show_overlay(&app, false);
     let images = shots.take(&image_ids.unwrap_or_default()).map_err(err)?;
     live.ask(&app, &text, images)
 }
 
-/// Captures the screen the overlay is on (spec D1). Where the OS already keeps the overlay out of
-/// captures (Windows 10 2004+, macOS ≤14), it stays on screen, so nothing blinks. Elsewhere it is
-/// hidden only for the instant of the capture, then restored, even if the capture fails.
 #[tauri::command]
 async fn screenshot_capture(app: AppHandle) -> CmdResult<Shot> {
     use screenshot::Rect;
@@ -173,22 +281,22 @@ async fn screenshot_capture(app: AppHandle) -> CmdResult<Shot> {
     let all: Vec<Rect> = app.available_monitors().map(|ms| ms.iter().map(rect).collect()).unwrap_or_default();
     let data_dir = app.path().app_data_dir().map_err(err)?;
 
-    // Opening may show the desktop's screen picker the first time, so do it before hiding anything.
     let source = screenshot::Source::open(target, all, data_dir).await;
     let hide = protection::status().level != "hidden"
         && overlay.as_ref().is_some_and(|w| w.is_visible().unwrap_or(false));
     if hide {
         if let Some(w) = &overlay {
-            let _ = w.hide();
+            hide_overlay(w);
         }
-        // Give the compositor a frame or two to remove the window before capturing.
         tokio::time::sleep(std::time::Duration::from_millis(120)).await;
     }
     let captured = source.capture().await;
     if hide {
         if let Some(w) = &overlay {
-            let _ = w.show();
-            keep_overlay_on_top(w);
+            show_inactive(w);
+            // Screenshot hotkey is an explicit user action, and the user wants to type a
+            // question about the screenshot next. Give focus.
+            focus_overlay(w);
         }
     }
     let raw = captured.map_err(err)?;
@@ -219,7 +327,6 @@ fn audio_status(live: State<'_, Live>) -> AudioStatus {
     live.audio_status()
 }
 
-/// Overlay toggles: which audio sources to capture, and whether to answer heard questions automatically.
 #[tauri::command]
 fn audio_set(app: AppHandle, live: State<'_, Live>, interviewer: bool, you: bool, auto_answer: bool) {
     live.set_audio(&app, interviewer, you, auto_answer);
@@ -230,17 +337,14 @@ fn screen_share_protection() -> protection::Protection {
     protection::status()
 }
 
-/// Ends the interview from the overlay: stops the live session and closes the overlay. Brings the
-/// main window back, or quits if the user had closed it.
 #[tauri::command]
 fn overlay_close(app: AppHandle, live: State<'_, Live>) {
     close_overlay(&app, &live);
 }
 
-/// Shows the overlay and brings it to the front (unlike toggle, never hides it). The main window
-/// steps aside for the interview.
 #[tauri::command]
 fn overlay_show(app: AppHandle) {
+    // Explicit user action (UI button): focus is fine.
     present_overlay(&app, true);
 }
 
@@ -256,8 +360,6 @@ fn main_window_show(app: AppHandle) {
 
 // ---- main window --------------------------------------------------------------------------------
 
-/// Why the main window is hidden: auto-hidden for the overlay (ending the interview brings it back)
-/// or closed by the user (it stays hidden until SHORTCUT_OPEN or "Open Friday AI").
 #[derive(Default)]
 struct MainWindow {
     closed_by_user: AtomicBool,
@@ -269,8 +371,79 @@ fn show_main(app: &AppHandle) {
         let _ = main.unminimize();
         let _ = main.show();
         stay_hidden_from_capture(&main);
-        let _ = main.set_focus();
+        focus_window(&main);
     }
+}
+
+/// Focus a window because the user explicitly asked for it (hotkey, button, second launch, etc.).
+/// On Linux under X11, `present_with_time` uses the server time so the window manager does not
+/// reject the focus request as stale. For the overlay, call `focus_overlay`, which first lets the
+/// window take focus at all.
+#[cfg(target_os = "linux")]
+fn focus_window(w: &tauri::WebviewWindow) {
+    use gtk::prelude::*;
+    use std::{cell::Cell, rc::Rc, time::Duration};
+    let window = w.clone();
+    let _ = w.run_on_main_thread(move || {
+        gtk::glib::idle_add_local_once(move || {
+            let shown = window.gtk_window().ok().filter(|gtk_window| gtk_window.is_visible()).and_then(|gtk_window| {
+                let x11 = gtk_window.window()?.downcast::<gdkx11::X11Window>().ok()?;
+                Some((gtk_window, x11))
+            });
+            let Some((gtk_window, x11)) = shown else {
+                let _ = window.set_focus();
+                return;
+            };
+            let ask = move |gtk_window: &gtk::ApplicationWindow| {
+                gtk_window.present_with_time(gdkx11::functions::x11_get_server_time(&x11));
+            };
+            ask(&gtk_window);
+            let waiting = Rc::new(Cell::new(None));
+            waiting.set(Some(gtk_window.connect_map_event({
+                let waiting = waiting.clone();
+                move |gtk_window, _| {
+                    if let Some(handler) = waiting.take() {
+                        gtk_window.disconnect(handler);
+                        ask(gtk_window);
+                    }
+                    gtk::glib::Propagation::Proceed
+                }
+            })));
+            gtk::glib::timeout_add_local_once(Duration::from_secs(1), move || {
+                if let Some(handler) = waiting.take() {
+                    gtk_window.disconnect(handler);
+                }
+            });
+        });
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+fn focus_window(w: &tauri::WebviewWindow) {
+    let _ = w.set_focus();
+}
+
+/// Gives the overlay the keyboard because the user asked for it (Chat or Screenshot hotkey, a
+/// button). On Windows, `WS_EX_NOACTIVATE` is removed while the window is brought forward and put
+/// straight back: it only stops clicks and automatic activation, so the overlay keeps the keyboard
+/// until the user goes elsewhere. tao's `set_focus()` is no use here: it skips a window it has down
+/// as hidden (see the note at the top of this section).
+#[cfg(target_os = "windows")]
+fn focus_overlay(w: &tauri::WebviewWindow) {
+    if let Ok(hwnd) = w.hwnd() {
+        let ptr = hwnd.0 as *mut std::ffi::c_void;
+        win_style::allow_activation(ptr);
+        win_style::activate(ptr);
+        win_style::apply(ptr);
+    }
+}
+
+/// Linux and macOS: the overlay refuses focus entirely, so let it accept focus first. It goes back
+/// to refusing as soon as it loses the keyboard again (`on_window_event`).
+#[cfg(not(target_os = "windows"))]
+fn focus_overlay(w: &tauri::WebviewWindow) {
+    let _ = w.set_focusable(true);
+    focus_window(w);
 }
 
 #[tauri::command]
@@ -278,9 +451,8 @@ fn app_quit(app: AppHandle) {
     app.exit(0);
 }
 
-// ---- overlay window (spec E1/E4) ------------------------------------------------------------------
+// ---- overlay window -----------------------------------------------------------------------------
 
-/// Created hidden at startup so it is subscribed before the first answer streams.
 fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
     let (width, height) = (960.0, 640.0);
     let mut builder = WebviewWindowBuilder::new(app, "overlay", WebviewUrl::App("overlay.html".into()))
@@ -293,14 +465,15 @@ fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
         .always_on_top(true)
         .visible_on_all_workspaces(true)
         .skip_taskbar(true)
-        // Excluded from screen capture where the OS supports it (Windows 10 2004+, macOS ≤14).
         .content_protected(true)
         .focused(false)
+        // Refuses focus from the start. Without this, tao on Linux lets a window built unfocused
+        // accept focus again after its first draw, undoing `make_non_activating`.
+        .focusable(false)
+        // macOS: a window that is not the key window swallows the first click on it. The overlay is
+        // almost never the key window, so its buttons must take that click.
+        .accept_first_mouse(true)
         .visible(false);
-    // No OS resize edges: hovering one shows a resize-arrow pointer, and screen sharing captures the
-    // pointer even though the window is hidden. The overlay resizes itself from its corner grip
-    // instead (overlay.tsx, resizeFromCorner). Linux can't hide the window from capture anyway, and
-    // GTK sizes non-resizable windows differently, so it keeps its edges.
     #[cfg(not(target_os = "linux"))]
     {
         builder = builder.resizable(false);
@@ -309,44 +482,80 @@ fn create_overlay(app: &AppHandle) -> tauri::Result<()> {
         let scale = monitor.scale_factor();
         let size = monitor.size().to_logical::<f64>(scale);
         let pos = monitor.position().to_logical::<f64>(scale);
-        // Top-centre, close to where the interviewer's video usually is, so eyes barely move.
         builder = builder.position(pos.x + (size.width - width) / 2.0, pos.y + 24.0);
     }
-    builder.build()?;
+    let overlay = builder.build()?;
+    // Set WS_EX_NOACTIVATE + WS_EX_TOOLWINDOW (Windows) / skip_taskbar + focusable(false)
+    // (Linux) / set_focusable(false) (macOS) right away, before the first show.
+    make_non_activating(&overlay);
     Ok(())
 }
 
-/// Showing a hidden window again can bring back what was set when it was created: Windows gives an
-/// unowned window its taskbar button back on every show, and GTK drops the skip-taskbar hint. A
-/// taskbar button is exactly what shows up when the whole screen is shared, so re-apply both
-/// settings after every show.
+/// Re-applies settings that Windows and GTK silently drop across hide/show cycles: taskbar
+/// visibility and content protection (screen-share exclusion). Used for both windows, so nothing
+/// here may stop a window taking focus: the main window has to stay typeable.
 fn stay_hidden_from_capture(w: &tauri::WebviewWindow) {
     let _ = w.set_skip_taskbar(true);
     let _ = w.set_content_protected(true);
 }
 
-/// GTK can drop "keep above" and "on all workspaces" when a hidden window is shown again (tao),
-/// so the overlay would slip behind the next window the user switches to. Re-apply both.
+/// Overlay only: also re-applies what keeps it above other windows, out of Alt+Tab and unable to
+/// take focus.
 fn keep_overlay_on_top(w: &tauri::WebviewWindow) {
     let _ = w.set_always_on_top(true);
     let _ = w.set_visible_on_all_workspaces(true);
     stay_hidden_from_capture(w);
+    make_non_activating(w);
 }
 
-fn show_overlay(app: &AppHandle, focus: bool) {
-    if let Some(w) = app.get_webview_window("overlay") {
-        if !w.is_visible().unwrap_or(false) {
+/// Puts the overlay on screen without it becoming the foreground window.
+fn show_inactive(w: &tauri::WebviewWindow) {
+    // Ensure non-activating styles are applied BEFORE show, so SW_SHOWNOACTIVATE respects them
+    // and tao's show() doesn't grant focus on macOS/Linux.
+    make_non_activating(w);
+
+    #[cfg(target_os = "windows")]
+    {
+        if let Ok(hwnd) = w.hwnd() {
+            let ptr = hwnd.0 as *mut std::ffi::c_void;
+            win_style::show_without_activation(ptr);
+        } else {
             let _ = w.show();
-            keep_overlay_on_top(&w);
         }
-        if focus {
-            let _ = w.set_focus();
-        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = w.show();
+    }
+
+    keep_overlay_on_top(w);
+}
+
+/// Hides the overlay. On Windows it was shown with `ShowWindow` directly, so tao's `hide()` thinks
+/// there is nothing to hide (see the note at the top of the non-activating section).
+fn hide_overlay(w: &tauri::WebviewWindow) {
+    let _ = w.hide();
+    #[cfg(target_os = "windows")]
+    if let Ok(hwnd) = w.hwnd() {
+        win_style::hide(hwnd.0 as *mut std::ffi::c_void);
     }
 }
 
-/// Shows the overlay for the interview and hides the main window so only the overlay is on screen.
-/// (Asking a warm-up question from the main window uses `show_overlay` and keeps it open.)
+/// Show the overlay. If `focus` is false, the window is displayed without ever becoming the
+/// foreground window — this is the path used for auto-answers, so the browser / meeting app
+/// never sees a `blur` event and tab-switch detection stays quiet.
+fn show_overlay(app: &AppHandle, focus: bool) {
+    let Some(w) = app.get_webview_window("overlay") else { return };
+    if !w.is_visible().unwrap_or(false) {
+        show_inactive(&w);
+    }
+    if focus {
+        focus_overlay(&w);
+    }
+}
+
+/// Show the overlay, hide the main window. `focus` should be true only when the user explicitly
+/// asked for the overlay (hotkey / button).
 fn present_overlay(app: &AppHandle, focus: bool) {
     show_overlay(app, focus);
     if let Some(main) = app.get_webview_window("main") {
@@ -354,26 +563,23 @@ fn present_overlay(app: &AppHandle, focus: bool) {
     }
 }
 
-/// Global shortcut → overlay command ("answer", "screenshot", "chat").
+/// Global-shortcut handler for overlay commands that need the keyboard (Screenshot, Chat). The
+/// user pressed a hotkey on purpose, so focus is wanted here.
 fn overlay_command(app: &AppHandle, command: &str) {
-    present_overlay(app, command == "chat" || command == "screenshot");
+    present_overlay(app, true);
     let _ = app.emit_to("overlay", "overlay:command", command);
 }
 
 fn close_overlay(app: &AppHandle, live: &Live) {
     live.disconnect(app);
     if let Some(w) = app.get_webview_window("overlay") {
-        let _ = w.hide();
+        hide_overlay(&w);
     }
     if !app.state::<MainWindow>().closed_by_user.load(Ordering::Relaxed) {
         show_main(app);
     }
 }
 
-/// Closing the main window only hides it: the app keeps running in the background so a window
-/// closed by mistake comes back with SHORTCUT_OPEN (or "Open Friday AI" in the overlay), and the
-/// overlay keeps working during an interview. "Quit Friday AI" exits for real. Closing the overlay
-/// itself (e.g. Alt+F4) ends the interview.
 fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
     let app = window.app_handle();
     match window.label() {
@@ -393,26 +599,22 @@ fn on_close_requested(window: &tauri::Window, api: &tauri::CloseRequestApi) {
 fn toggle_overlay(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("overlay") {
         if w.is_visible().unwrap_or(false) {
-            let _ = w.hide();
+            hide_overlay(&w);
         } else {
+            // Hotkey-driven show: no focus, so the browser keeps the cursor.
             present_overlay(app, false);
         }
     }
 }
 
-// ---- app --------------------------------------------------------------------------------------------
+// ---- app ----------------------------------------------------------------------------------------
 
-/// Wayland compositors (GNOME, KDE) ignore a window's request to stay above others or on every
-/// workspace, so the overlay disappears behind whatever window the user switches to. Under XWayland
-/// they honour both. Overrides an inherited GDK_BACKEND=wayland (common in desktop sessions and
-/// editor terminals). Must run before GTK starts; FRIDAY_NATIVE_WAYLAND=1 opts out.
 fn prefer_xwayland() {
     #[cfg(target_os = "linux")]
     if std::env::var_os("WAYLAND_DISPLAY").is_some()
         && std::env::var_os("DISPLAY").is_some()
         && std::env::var_os("FRIDAY_NATIVE_WAYLAND").is_none()
     {
-        // SAFETY: called first thing in run(), before any other thread exists.
         unsafe { std::env::set_var("GDK_BACKEND", "x11") };
     }
 }
@@ -421,7 +623,6 @@ fn prefer_xwayland() {
 pub fn run() {
     prefer_xwayland();
     let mut builder = tauri::Builder::default()
-        // Must be first: a second launch focuses the running app instead of starting another.
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| show_main(app)))
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_clipboard_manager::init())
@@ -442,16 +643,20 @@ pub fn run() {
             parse(config::SHORTCUT_CHAT),
             parse(config::SHORTCUT_OPEN),
         );
+        let acts_on = if cfg!(target_os = "linux") { ShortcutState::Released } else { ShortcutState::Pressed };
         builder = builder.plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(move |app, shortcut, event| {
-                    if event.state != ShortcutState::Pressed {
+                    if *shortcut == answer && event.state == ShortcutState::Pressed {
+                        let _ = app.emit_to("overlay", "overlay:command", "answer");
+                    }
+                    if event.state != acts_on {
                         return;
                     }
                     if *shortcut == toggle {
                         toggle_overlay(app);
                     } else if *shortcut == answer {
-                        overlay_command(app, "answer");
+                        present_overlay(app, false);
                     } else if *shortcut == screenshot {
                         overlay_command(app, "screenshot");
                     } else if *shortcut == chat {
@@ -465,15 +670,19 @@ pub fn run() {
     }
 
     builder
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
-                on_close_requested(window, api);
+        .on_window_event(|window, event| match event {
+            tauri::WindowEvent::CloseRequested { api, .. } => on_close_requested(window, api),
+            // Linux and macOS: the overlay was given the keyboard for Chat or Screenshot
+            // (`focus_overlay`) and has now lost it, so it goes back to refusing focus.
+            #[cfg(not(target_os = "windows"))]
+            tauri::WindowEvent::Focused(false) if window.label() == "overlay" => {
+                if let Some(w) = window.app_handle().get_webview_window("overlay") {
+                    make_non_activating(&w);
+                }
             }
+            _ => {}
         })
         .setup(|app| {
-            // No Dock icon or menu bar on macOS: the app lives only in its windows and hotkeys.
-            // LSUIElement in Info.plist already keeps the icon out of the Dock from launch; this
-            // covers `tauri dev`, which runs the bare binary without that plist.
             #[cfg(target_os = "macos")]
             app.set_activation_policy(tauri::ActivationPolicy::Accessory);
 
@@ -495,7 +704,6 @@ pub fn run() {
             #[cfg(desktop)]
             {
                 use tauri_plugin_global_shortcut::GlobalShortcutExt;
-                // Global hotkeys are unavailable on some Linux Wayland sessions; the buttons still work.
                 for key in [
                     config::SHORTCUT_TOGGLE,
                     config::SHORTCUT_ANSWER,
@@ -542,8 +750,6 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building Friday AI")
         .run(|_app, _event| {
-            // macOS: launching the app again while the main window is hidden (closed during an
-            // interview) brings it back.
             #[cfg(target_os = "macos")]
             if let tauri::RunEvent::Reopen { .. } = _event {
                 show_main(_app);
