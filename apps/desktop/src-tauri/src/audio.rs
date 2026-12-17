@@ -10,7 +10,7 @@
 use std::{
     sync::{
         mpsc::{self, RecvTimeoutError},
-        Arc,
+        Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -21,6 +21,10 @@ use serde::Serialize;
 pub const SAMPLE_RATE: u32 = 16_000;
 /// 80 ms per frame, the chunk size Deepgram recommends for Flux.
 const FRAME_SAMPLES: usize = 1280;
+/// A microphone delivers samples all the time, even in silence. This long with none means the
+/// capture has died without saying so (seen after sleep and Bluetooth drop-outs), so it is ended and
+/// opened again. System audio can't be judged this way: it delivers nothing while nothing plays.
+const MIC_STALL: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,32 +73,58 @@ impl Drop for Capture {
 /// Starts capturing `source`. Blocks briefly while the device opens, so call it off the main thread.
 pub fn start(source: Source, sink: Sink, on_fail: OnFail) -> Result<Capture, String> {
     let (tx, rx) = mpsc::channel::<Vec<i16>>();
-    let stop = backend::start(source, tx, on_fail)?;
+    // Shared by the backend and the stall check below; whichever notices first reports it, once.
+    let on_fail = Arc::new(Mutex::new(Some(on_fail)));
+    let report = move |error: String| {
+        let f = on_fail.lock().unwrap().take();
+        if let Some(f) = f {
+            f(error);
+        }
+    };
+    let stop = backend::start(source, tx, Box::new(report.clone()))?;
+    let stall = (source == Source::You).then_some(MIC_STALL);
     thread::Builder::new()
         .name(format!("audio-{}", source.name()))
-        .spawn(move || pump(source, rx, sink))
+        .spawn(move || {
+            if pump(source, rx, sink, stall) == PumpEnd::Stalled {
+                report("The microphone stopped sending audio.".into());
+            }
+        })
         .map_err(|e| e.to_string())?;
     Ok(Capture { stop: Some(stop) })
 }
 
+#[derive(Debug, PartialEq)]
+enum PumpEnd {
+    /// The backend dropped its sender.
+    Closed,
+    /// Nothing arrived for `stall`.
+    Stalled,
+}
+
 /// Cuts the sample stream into tagged frames. Fills gaps with silence: some devices deliver nothing
 /// while nothing plays (WASAPI loopback), but speech-to-text has to hear the silence to notice
-/// that a question has ended. Returns when the backend drops its sender.
-fn pump(source: Source, rx: mpsc::Receiver<Vec<i16>>, sink: Sink) {
+/// that a question has ended. Returns when the backend drops its sender, or after `stall` without samples.
+fn pump(source: Source, rx: mpsc::Receiver<Vec<i16>>, sink: Sink, stall: Option<Duration>) -> PumpEnd {
     let mut buf: Vec<i16> = Vec::with_capacity(FRAME_SAMPLES * 4);
     let mut last = Instant::now();
+    let mut heard = Instant::now();
     loop {
         match rx.recv_timeout(Duration::from_millis(120)) {
             Ok(samples) => {
                 buf.extend_from_slice(&samples);
                 last = Instant::now();
+                heard = last;
             }
             Err(RecvTimeoutError::Timeout) => {
+                if stall.is_some_and(|s| heard.elapsed() > s) {
+                    return PumpEnd::Stalled;
+                }
                 let missing = (last.elapsed().as_secs_f64() * SAMPLE_RATE as f64) as usize;
                 buf.resize(buf.len() + missing, 0);
                 last = Instant::now();
             }
-            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Disconnected) => return PumpEnd::Closed,
         }
         while buf.len() >= FRAME_SAMPLES {
             let mut frame = Vec::with_capacity(1 + FRAME_SAMPLES * 2);
@@ -115,7 +145,6 @@ mod backend {
         process::{Command, Stdio},
         sync::{
             atomic::{AtomicBool, Ordering},
-            Mutex,
         },
     };
 
@@ -199,7 +228,6 @@ mod backend {
 mod backend {
     use super::*;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
-    use std::sync::Mutex;
 
     /// cpal streams aren't Send on every platform, so each lives on its own thread until stopped.
     pub fn start(source: Source, tx: mpsc::Sender<Vec<i16>>, on_fail: OnFail) -> Result<Stop, String> {
@@ -260,8 +288,13 @@ mod backend {
                 },
                 move |err: cpal::Error| {
                     use cpal::ErrorKind::*;
-                    // Glitches and default-device switches are handled by cpal; the rest end the stream.
-                    if matches!(err.kind(), Xrun | DeviceChanged | RealtimeDenied) {
+                    // Glitches don't matter. Everything else ends this capture, and live.rs opens a new
+                    // one on the current device. On Windows that includes every switch of the default
+                    // device (a headset connecting), reported as StreamInvalidated. On macOS the
+                    // microphone follows the switch by itself (DeviceChanged), but system audio is
+                    // recorded from the one device it was opened on.
+                    let follows = source == Source::You && err.kind() == DeviceChanged;
+                    if follows || matches!(err.kind(), Xrun | RealtimeDenied) {
                         log::debug!("audio {}: {err}", source.name());
                         return;
                     }
@@ -380,6 +413,20 @@ mod tests {
             let n = count(rate, 3);
             assert!((n as i64 - 48_000).abs() <= 2, "{rate} Hz → {n} samples in 3 s");
         }
+    }
+
+    #[test]
+    fn a_silent_microphone_stream_is_reported_but_quiet_system_audio_is_not() {
+        let sink: Sink = Arc::new(|_| {});
+        let (_tx, rx) = mpsc::channel();
+        assert_eq!(pump(Source::You, rx, sink.clone(), Some(Duration::from_millis(300))), PumpEnd::Stalled);
+
+        let (tx, rx) = mpsc::channel();
+        let quiet = thread::spawn(move || pump(Source::Interviewer, rx, sink, None));
+        thread::sleep(Duration::from_millis(500));
+        assert!(!quiet.is_finished());
+        drop(tx);
+        assert_eq!(quiet.join().unwrap(), PumpEnd::Closed);
     }
 
     #[test]

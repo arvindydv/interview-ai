@@ -3,7 +3,10 @@
 
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +27,24 @@ use crate::{
 
 /// No message from the server for this long (it pongs every 5 s heartbeat) means the link is dead.
 const DEAD_AFTER: Duration = Duration::from_secs(20);
+/// Opening the connection, or handing one message to it, takes far less than this on any link that can
+/// carry live audio. Without a limit a dropped network leaves either waiting for many minutes, and
+/// while a write waits the DEAD_AFTER check can't run.
+const NET_TIMEOUT: Duration = Duration::from_secs(10);
+/// A capture that ran this long before failing was healthy: its next retry is quick again.
+const CAPTURE_HEALTHY: Duration = Duration::from_secs(30);
+
+/// How long one message may take to send: screenshots are megabytes, and slow uplinks exist (25 KB/s).
+fn send_limit(bytes: usize) -> Duration {
+    NET_TIMEOUT + Duration::from_secs(bytes as u64 / 25_000)
+}
+
+/// How long to wait before opening a failed capture again: at once after a device switch, then
+/// slower while the device stays unavailable. It never gives up while the interview runs.
+fn capture_retry_delay(failures: u32) -> Duration {
+    Duration::from_millis((300u64 << failures.min(5)).min(5_000))
+}
+
 #[derive(Clone, Serialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct LiveStatus {
@@ -89,6 +110,16 @@ enum Outgoing {
     Audio(Vec<u8>),
 }
 
+/// Reopening one source's capture after it failed.
+#[derive(Default)]
+struct Retry {
+    /// Failures in a row.
+    failures: u32,
+    started: Option<Instant>,
+    /// Identifies the latest scheduled retry, so an older one that wakes up later does nothing.
+    scheduled: u64,
+}
+
 #[derive(Default)]
 struct Inner {
     status: LiveStatus,
@@ -97,6 +128,7 @@ struct Inner {
     asked_at: HashMap<String, Instant>,
     audio: AudioStatus,
     captures: HashMap<Source, Capture>,
+    retries: HashMap<Source, Retry>,
     /// Bumped on every connect/disconnect, so a capture that finishes opening late can tell it is stale.
     generation: u64,
     started_at: Option<u64>,
@@ -155,6 +187,7 @@ impl Live {
             inner.asked_at.clear();
             inner.generation += 1;
             inner.started_at = None;
+            inner.retries.clear();
             for s in Source::ALL {
                 let status = inner.audio.source(s);
                 status.state = "off";
@@ -226,23 +259,35 @@ impl Live {
     }
 
     fn start_capture(&self, app: &AppHandle, source: Source, generation: u64) {
+        let dead = Arc::new(AtomicBool::new(false));
         let sink: audio::Sink = {
             let this = self.clone();
             std::sync::Arc::new(move |frame| this.send_audio(frame))
         };
         let on_fail: audio::OnFail = {
-            let (this, app) = (self.clone(), app.clone());
-            Box::new(move |error| this.capture_failed(&app, source, generation, error))
+            let (this, app, dead) = (self.clone(), app.clone(), dead.clone());
+            Box::new(move |error| {
+                dead.store(true, Ordering::SeqCst);
+                this.capture_failed(&app, source, generation, error)
+            })
         };
         let result = audio::start(source, sink, on_fail);
+        let failed = result.is_err();
         {
             let mut inner = self.0.lock().unwrap();
             if inner.generation != generation || !inner.audio.source(source).enabled {
                 return; // the session ended (or the source was turned off) meanwhile; drops the capture
             }
             match result {
+                // It already failed, before it could be stored: capture_failed opens it again.
+                Ok(_) if dead.load(Ordering::SeqCst) => {
+                    let status = inner.audio.source(source);
+                    status.state = "error";
+                    status.error.get_or_insert_with(|| "The audio device stopped.".into());
+                }
                 Ok(capture) => {
                     inner.captures.insert(source, capture);
+                    inner.retries.entry(source).or_default().started = Some(Instant::now());
                     inner.audio.source(source).state = "on";
                 }
                 Err(error) => {
@@ -255,6 +300,47 @@ impl Live {
         }
         self.emit_audio(app);
         self.send_listen();
+        if failed {
+            self.retry_capture(app, source, generation);
+        }
+    }
+
+    /// Opens a failed capture again after a short wait, for as long as the interview runs and the
+    /// source is on. Headsets connect, disconnect and fall asleep during an interview; without this,
+    /// one such change meant nothing more was heard until the user toggled the source.
+    fn retry_capture(&self, app: &AppHandle, source: Source, generation: u64) {
+        let (delay, scheduled) = {
+            let mut inner = self.0.lock().unwrap();
+            if inner.generation != generation {
+                return;
+            }
+            let retry = inner.retries.entry(source).or_default();
+            if retry.started.take().is_some_and(|at| at.elapsed() >= CAPTURE_HEALTHY) {
+                retry.failures = 0;
+            }
+            let delay = capture_retry_delay(retry.failures);
+            retry.failures += 1;
+            retry.scheduled += 1;
+            (delay, retry.scheduled)
+        };
+        let (this, app) = (self.clone(), app.clone());
+        tauri::async_runtime::spawn_blocking(move || {
+            std::thread::sleep(delay);
+            {
+                let mut inner = this.0.lock().unwrap();
+                let current = inner.generation == generation
+                    && inner.retries.get(&source).is_some_and(|r| r.scheduled == scheduled)
+                    && !inner.captures.contains_key(&source);
+                let status = inner.audio.source(source);
+                // Turned off, or already being opened by the toggle, meanwhile: nothing to do.
+                if !current || !status.enabled || status.state != "error" {
+                    return;
+                }
+                status.state = "starting";
+            }
+            log::info!("audio {}: opening it again", source.name());
+            this.start_capture(&app, source, generation);
+        });
     }
 
     fn capture_failed(&self, app: &AppHandle, source: Source, generation: u64, error: String) {
@@ -275,6 +361,7 @@ impl Live {
         }
         self.emit_audio(app);
         self.send_listen();
+        self.retry_capture(app, source, generation);
     }
 
     fn send_audio(&self, frame: Vec<u8>) {
@@ -372,7 +459,7 @@ impl Live {
         );
         // TCP_NODELAY: audio frames, pings and questions are small, latency-critical writes that
         // Nagle's algorithm would otherwise hold back waiting for the previous segment's ACK.
-        let (ws, _) = tokio_tungstenite::connect_async_with_config(req, None, true).await.map_err(|e| e.to_string())?;
+        let (ws, _) = timed("connecting", NET_TIMEOUT, tokio_tungstenite::connect_async_with_config(req, None, true)).await?;
         let (mut write, mut read) = ws.split();
         *attempts = 0;
         // Audio queued before the connection dropped is stale by now; keep anything else.
@@ -384,7 +471,7 @@ impl Live {
         }
         let listen = self.0.lock().unwrap().audio.listen_message();
         for text in std::iter::once(listen).chain(pending) {
-            write.send(Message::text(text)).await.map_err(|e| e.to_string())?;
+            timed("sending", send_limit(text.len()), write.send(Message::text(text))).await?;
         }
         self.set_status(app, LiveStatus { state: "connected", session_id: Some(session_id.into()), ..Default::default() });
 
@@ -410,7 +497,7 @@ impl Live {
                         Outgoing::Text(text) => Message::text(text),
                         Outgoing::Audio(frame) => Message::binary(frame),
                     };
-                    write.send(msg).await.map_err(|e| e.to_string())?;
+                    timed("sending", send_limit(msg.len()), write.send(msg)).await?;
                 }
                 _ = heartbeat.tick() => {
                     if last_heard.elapsed() > DEAD_AFTER {
@@ -418,7 +505,7 @@ impl Live {
                     }
                     let t = started.elapsed().as_millis() as u64;
                     let ping = json!({ "type": "ping", "t": t }).to_string();
-                    write.send(Message::text(ping)).await.map_err(|e| e.to_string())?;
+                    timed("sending", NET_TIMEOUT, write.send(Message::text(ping))).await?;
                 }
             }
         }
@@ -468,6 +555,18 @@ impl Live {
     }
 }
 
+/// Runs one network step with a time limit, so a dead link ends the connection (and it reconnects).
+async fn timed<T, E: std::fmt::Display>(
+    what: &str,
+    limit: Duration,
+    step: impl std::future::Future<Output = Result<T, E>>,
+) -> Result<T, String> {
+    match tokio::time::timeout(limit, step).await {
+        Ok(result) => result.map_err(|e| e.to_string()),
+        Err(_) => Err(format!("The network is not responding ({what})")),
+    }
+}
+
 /// The reason to show when a server message says the free trial ran out (which ends the session).
 fn trial_ended(msg: &Value) -> Option<String> {
     let session_wide = msg["type"] == "error" && msg["turnId"].is_null();
@@ -479,6 +578,26 @@ fn trial_ended(msg: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_capture_is_retried_at_once_then_slower_but_forever() {
+        assert_eq!(capture_retry_delay(0), Duration::from_millis(300));
+        assert_eq!(capture_retry_delay(1), Duration::from_millis(600));
+        assert_eq!(capture_retry_delay(1_000), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn a_network_step_that_never_finishes_fails() {
+        tauri::async_runtime::block_on(async {
+            tokio::time::timeout(NET_TIMEOUT * 2, async {
+                let stuck = std::future::pending::<Result<(), String>>();
+                assert!(timed("sending", Duration::from_millis(50), stuck).await.is_err());
+                assert_eq!(timed("sending", NET_TIMEOUT, async { Ok::<_, String>(1) }).await, Ok(1));
+            })
+            .await
+            .expect("timed() must end by itself");
+        });
+    }
 
     #[test]
     fn trial_ended_ends_the_session() {
