@@ -57,6 +57,9 @@ function applyOpacity(value: number) {
 
 /** Matches IMAGE_LIMITS.maxImages in packages/shared (multi-screenshot context, spec D4). */
 const MAX_SHOTS = 6;
+/** A listening problem is shown once it has lasted this long, and at most this often. */
+const PROBLEM_LASTS_MS = 1_500;
+const PROBLEM_REPEAT_MS = 5 * 60_000;
 const appWindow = getCurrentWindow();
 
 /**
@@ -686,13 +689,23 @@ function Overlay() {
   }, [transcript, hearing, status.state, openChat, flash, ask]);
 
   // Surface capture and speech-to-text problems once each (the toggles keep showing them on hover).
+  // Captures reopen by themselves after a device switch, so only a problem that lasts is worth
+  // interrupting for, and one that keeps coming back isn't repeated on every retry.
   const problem =
     (audio?.interviewer.state === 'error' && audio.interviewer.error) ||
     (audio?.you.state === 'error' && audio.you.error) ||
     (connected && listening?.error) ||
     null;
+  const flashed = useRef<{ problem: string; at: number } | null>(null);
   useEffect(() => {
-    if (problem) flash(problem);
+    if (!problem) return;
+    const id = setTimeout(() => {
+      const last = flashed.current;
+      if (last?.problem === problem && Date.now() - last.at < PROBLEM_REPEAT_MS) return;
+      flashed.current = { problem, at: Date.now() };
+      flash(problem);
+    }, PROBLEM_LASTS_MS);
+    return () => clearTimeout(id);
   }, [problem, flash]);
 
   // Each press captures the screen and appends it to the chat bar; Enter sends them all (spec D1/D4).

@@ -24,7 +24,7 @@ interface FluxOptions {
   keyterms?: string[];
   /** The longest silence before a turn is ended anyway; DEEPGRAM_EOT_TIMEOUT_MS by default. */
   eotTimeoutMs?: number;
-  /** `epoch` increases with every (re)connection; turn indexes restart from 0 on each one. */
+  /** `epoch` is different for every connection of every stream; turn indexes restart from 0 on each one. */
   onTurn: (turn: TurnInfo, epoch: number) => void;
   onState: (state: ListenState, error?: string) => void;
   log: { info: (o: object, m: string) => void; warn: (o: object, m: string) => void };
@@ -38,6 +38,12 @@ const STALL_MS = 15_000;
 
 /** One Flux stream (one audio source). Reconnects with backoff until closed. */
 export class FluxStream {
+  /**
+   * Shared by all streams, and starting from the clock so it is also new after a server restart: the
+   * desktop app keys transcript lines by it, and a repeated key would overwrite an old line instead
+   * of adding the new one (after a reconnect, or when a source is turned off and on).
+   */
+  private static lastEpoch = Date.now();
   private ws: WebSocket | null = null;
   private closed = false;
   private attempts = 0;
@@ -98,7 +104,7 @@ export class FluxStream {
 
     ws.on('open', () => {
       this.attempts = 0;
-      this.epoch += 1;
+      this.epoch = ++FluxStream.lastEpoch;
       this.lastHeard = Date.now();
       this.opts.onState('up');
     });
