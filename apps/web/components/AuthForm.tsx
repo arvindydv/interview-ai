@@ -2,9 +2,9 @@
 import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter, useSearchParams } from 'next/navigation';
-import { ArrowLeft, ArrowRight, Check, CircleCheck, Eye, EyeOff, Laptop, Lock, Mail, User } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Check, CircleCheck, Eye, EyeOff, Laptop, Lock, Mail, Phone, User } from 'lucide-react';
 import type { EmailOtpType } from '@supabase/supabase-js';
-import { FREE_MINUTES } from '@parakeet/shared';
+import { FREE_MINUTES, normalizePhone } from '@parakeet/shared';
 import { company } from '@/lib/company';
 import { safeNext } from '@/lib/safeNext';
 import { handoffSupabase, isAllowedDesktopRedirect, supabase } from '@/lib/supabase';
@@ -132,6 +132,26 @@ function NameInput({ value, onChange, autoFocus }: { value: string; onChange: (v
   );
 }
 
+function PhoneInput({ value, onChange }: { value: string; onChange: (v: string) => void }) {
+  return (
+    <div className="relative">
+      <Phone size={17} className="pointer-events-none absolute top-1/2 left-3.5 -translate-y-1/2 text-faint" />
+      <input
+        id="phone"
+        type="tel"
+        required
+        autoComplete="tel"
+        maxLength={24}
+        value={value}
+        onChange={(e) => onChange(e.target.value)}
+        className="input !pl-10"
+        aria-label="Phone number with country code"
+        placeholder="+91 98765 43210"
+      />
+    </div>
+  );
+}
+
 function EmailInput({ value, onChange, autoFocus }: { value: string; onChange: (v: string) => void; autoFocus?: boolean }) {
   return (
     <div className="relative">
@@ -169,6 +189,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
   const [step, setStep] = useState<Step>('password');
   const [codeType, setCodeType] = useState<EmailOtpType>('email');
   const [name, setName] = useState('');
+  const [phone, setPhone] = useState('+91 ');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -239,13 +260,22 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
     setStep('code');
   }
 
+  /** The phone number from the sign-up form, in the form it's stored in. */
+  function requirePhone() {
+    const normalized = normalizePhone(phone);
+    if (!normalized) throw new Error('Enter a valid phone number with its country code, like +91 98765 43210.');
+    return normalized;
+  }
+
   const sendSignInCode = (resent = false) =>
     run(async () => {
+      // Saved only if this creates the account.
+      const data = signup ? { phone: requirePhone() } : undefined;
       // Existing accounts can always sign in; a temporary inbox can't create a new one.
       const check = await checkEmail(email);
       const { error } = await client.auth.signInWithOtp({
         email,
-        options: { shouldCreateUser: check.ok, emailRedirectTo: callbackUrl(), captchaToken: captcha.require() },
+        options: { shouldCreateUser: check.ok, data, emailRedirectTo: callbackUrl(), captchaToken: captcha.require() },
       });
       if (error && !check.ok && /signups? not allowed|not found/i.test(error.message)) throw new Error(check.message);
       if (error) throw error;
@@ -280,6 +310,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
     run(async () => {
       if (signup) {
         if (!name.trim()) throw new Error('Please enter your name.');
+        const phoneNumber = requirePhone();
         if (password.length < MIN_PASSWORD_LENGTH) {
           throw new Error(`Your password needs at least ${MIN_PASSWORD_LENGTH} characters.`);
         }
@@ -289,7 +320,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
         const { data, error } = await client.auth.signUp({
           email,
           password,
-          options: { emailRedirectTo: callbackUrl(), data: { full_name: name.trim() }, captchaToken: captcha.require() },
+          options: { emailRedirectTo: callbackUrl(), data: { full_name: name.trim(), phone: phoneNumber }, captchaToken: captcha.require() },
         });
         if (error) throw error;
         // A session here means the project auto-confirms emails, so no code was sent and the
@@ -408,6 +439,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
           >
             {signup && <NameInput value={name} onChange={setName} autoFocus />}
             <EmailInput value={email} onChange={setEmail} autoFocus={!signup} />
+            {signup && <PhoneInput value={phone} onChange={setPhone} />}
             <div>
               <PasswordInput
                 value={password}
@@ -478,6 +510,7 @@ export function AuthForm({ mode }: { mode: AuthMode }) {
           </p>
           <div className="mt-8 space-y-4">
             <EmailInput value={email} onChange={setEmail} autoFocus />
+            {signup && step === 'email' && <PhoneInput value={phone} onChange={setPhone} />}
             <button disabled={busy} className="btn btn-primary w-full py-3">
               {busy ? <Spinner /> : <>Send code <ArrowRight size={16} /></>}
             </button>

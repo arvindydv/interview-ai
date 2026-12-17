@@ -31,7 +31,7 @@ export default function UsersPage() {
       <div className="flex flex-wrap items-center gap-2">
         <label className="relative min-w-[240px] flex-1">
           <Search size={16} className="pointer-events-none absolute top-1/2 left-3 -translate-y-1/2 text-faint" />
-          <input className="input !py-2 !pl-9 !text-sm" placeholder="Search email or user ID" value={search} onChange={(e) => setSearch(e.target.value)} />
+          <input className="input !py-2 !pl-9 !text-sm" placeholder="Search email, phone or user ID" value={search} onChange={(e) => setSearch(e.target.value)} />
         </label>
         <select className={selectCls} value={status} onChange={(e) => setStatus(e.target.value)} aria-label="Status">
           <option value="">Any status</option>
@@ -53,7 +53,7 @@ export default function UsersPage() {
         {d && d.rows.length === 0 ? (
           <Empty>No users match these filters.</Empty>
         ) : (
-          <Table head={['User', 'Plan', 'Status', 'Questions', 'Devices', 'Resume', 'Last active', 'Joined']}>
+          <Table head={['User', 'Phone', 'Plan', 'Status', 'Questions', 'Devices', 'Resume', 'Last active', 'Joined']}>
             {d?.rows.map((u) => (
               <tr key={u.id} className="cursor-pointer transition hover:bg-white/[0.02]" onClick={() => router.push(`/users/${u.id}`)}>
                 <td className="max-w-[280px] px-5 py-3">
@@ -69,6 +69,15 @@ export default function UsersPage() {
                       <p className="truncate text-xs capitalize text-faint">{u.authProvider}</p>
                     </div>
                   </div>
+                </td>
+                <td className="whitespace-nowrap px-5 py-3 tabular-nums">
+                  {u.phone && <p>{u.phone}</p>}
+                  {u.resumePhone && u.resumePhone !== u.phone && (
+                    <p className={u.phone ? 'text-xs text-faint' : undefined}>
+                      {u.resumePhone} <span className="text-xs text-faint">resume</span>
+                    </p>
+                  )}
+                  {!u.phone && !u.resumePhone && <span className="text-faint">–</span>}
                 </td>
                 <td className="px-5 py-3">
                   <Pill tone={u.plan === 'free' ? 'neutral' : 'info'}>{u.plan}</Pill>

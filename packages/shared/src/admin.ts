@@ -97,6 +97,10 @@ export interface AdminUserRow {
   devices: number;
   questions: number;
   hasResume: boolean;
+  /** Given at sign-up, not verified. */
+  phone: string | null;
+  /** Found in the resume's text. */
+  resumePhone: string | null;
   online: boolean;
 }
 
@@ -195,6 +199,8 @@ export interface AdminUserDetail {
     status: string;
     error: string | null;
     charCount: number;
+    /** Found in the resume's text. */
+    phone: string | null;
     profile: unknown;
     createdAt: string;
   } | null;

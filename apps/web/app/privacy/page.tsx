@@ -52,12 +52,12 @@ export default function PrivacyPage() {
       <LegalSection id="collect" title="2. What we collect">
         <ul>
           <li>
-            <strong>Account details:</strong> your email address, how you sign in, your plan, and when you created your
+            <strong>Account details:</strong> your name, email address and phone number, how you sign in, your plan, and when you created your
             account.
           </li>
           <li>
-            <strong>Interview profile:</strong> resumes you upload, the profile we build from them (skills, roles,
-            projects, stories), and the company, role and job description you enter for each interview.
+            <strong>Interview profile:</strong> resumes you upload, the phone number in them, the profile we build from them
+            (skills, roles, projects, stories), and the company, role and job description you enter for each interview.
           </li>
           <li>
             <strong>Live session audio:</strong> while a live session is running, call audio is streamed to our

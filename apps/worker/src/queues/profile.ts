@@ -1,6 +1,6 @@
 import { UnrecoverableError, Worker, type Job } from 'bullmq';
 import { z } from 'zod';
-import type { ResumeProfile } from '@parakeet/shared';
+import { findResumePhone, type ResumeProfile } from '@parakeet/shared';
 import { sql } from '../db.js';
 import { env } from '../env.js';
 import { PermanentError, defaultModel, llmConfigured, structured } from '../llm.js';
@@ -71,6 +71,9 @@ async function parseResume(job: Job<{ resumeId: string }>) {
   const { resumeId } = job.data;
   const [row] = await sql<{ text: string }[]>`select text from public.resumes where id = ${resumeId}`;
   if (!row) return { skipped: 'resume deleted' };
+
+  // Read from the text, not by the model, so it's saved even when the analysis fails.
+  await sql`update public.resumes set phone = ${findResumePhone(row.text)} where id = ${resumeId}`;
 
   if (!llmConfigured()) {
     await finish(resumeId, 'ready', null, 'Detailed analysis needs the AI model to be configured.');

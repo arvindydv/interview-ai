@@ -9,3 +9,4 @@ export * from './history.js';
 export * from './partners.js';
 export * from './feedback.js';
 export * from './models.js';
+export * from './phone.js';
