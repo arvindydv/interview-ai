@@ -108,16 +108,21 @@ export function InviteEmail(props: AuthEmailProps) {
   );
 }
 
-/** Supabase "recovery" template. Friday AI is passwordless, but this keeps the flow branded if enabled. */
+/**
+ * Password reset (Supabase "recovery" template), used by "Forgot password?". Code only, no link: the
+ * website asks for the code, and a link would open a page that can't set the new password.
+ */
 export function RecoveryEmail(props: AuthEmailProps) {
   const p = { ...go, ...props };
   return (
-    <Layout appUrl={p.siteUrl} preview={`Recover access to your ${brand.name} account`} footerNote={<>Sent to {p.email}. {notYou}</>}>
-      <Eyebrow>Account recovery</Eyebrow>
-      <Title>Recover your account</Title>
-      <P>Use this code or the button below to get back into {brand.name}.</P>
-      <CodeBox code={p.token} caption="Expires in 10 minutes" />
-      <Button href={p.confirmationUrl}>Recover account</Button>
+    <Layout appUrl={p.siteUrl} preview={`Your ${brand.name} password reset code is ${p.token}`} footerNote={<>Sent to {p.email} because someone asked to reset the password. {notYou}</>}>
+      <Eyebrow>Password reset</Eyebrow>
+      <Title>Your password reset code</Title>
+      <P>
+        Enter this code in the {brand.name} window to choose a new password. It expires in 10 minutes, works once, and
+        replaces any code we sent you before.
+      </P>
+      <CodeBox code={p.token} caption={`For ${p.email} · Never share this code. ${brand.name} will never ask you for it.`} />
     </Layout>
   );
 }
@@ -131,5 +136,5 @@ export const supabaseTemplates = {
   email_change: { component: EmailChangeEmail, subject: `${go.token} is your code to confirm your new ${brand.name} email` },
   reauthentication: { component: ReauthenticationEmail, subject: `${go.token} is your ${brand.name} verification code` },
   invite: { component: InviteEmail, subject: `You’ve been invited to ${brand.name}` },
-  recovery: { component: RecoveryEmail, subject: `${go.token} is your ${brand.name} recovery code` },
+  recovery: { component: RecoveryEmail, subject: `${go.token} is your ${brand.name} password reset code` },
 } as const;

@@ -270,7 +270,7 @@ subject = "You’ve been invited to Friday AI"
 content_path = "./supabase/templates/invite.html"
 
 [auth.email.template.recovery]
-subject = "{{ .Token }} is your Friday AI recovery code"
+subject = "{{ .Token }} is your Friday AI password reset code"
 content_path = "./supabase/templates/recovery.html"
 # <<< auth email templates
 
