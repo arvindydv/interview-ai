@@ -90,13 +90,13 @@ export default async function settingsRoutes(app: FastifyInstance) {
   app.get('/v1/export', async (req, reply) => {
     const id = req.user.id;
     const [account] = await sql`
-      select id, email, auth_provider, public.current_plan(plan, plan_expires_at) as plan, plan_expires_at, history_retention,
+      select id, email, phone, auth_provider, public.current_plan(plan, plan_expires_at) as plan, plan_expires_at, history_retention,
              trial_seconds, trial_used_seconds, created_at
       from public.users where id = ${id}`;
     const [interviews, resumes, practice, sessions, turns, deviceRows, payments] = await Promise.all([
       sql`select id, field, company, role, round_type, jd_text as job_description, instructions, status as stage, scheduled_at, notes, created_at, updated_at
           from public.interview_sessions where user_id = ${id} order by created_at`,
-      sql`select file_name, text, parsed_json as profile, created_at from public.resumes where user_id = ${id}`,
+      sql`select file_name, text, phone, parsed_json as profile, created_at from public.resumes where user_id = ${id}`,
       sql`select id, title, round_type, difficulty, status, questions, answers, result, score, created_at, completed_at
           from public.practice_sessions where user_id = ${id} order by created_at`,
       sql`select id, connected_at, disconnected_at, seconds, summary from public.live_sessions

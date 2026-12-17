@@ -96,6 +96,7 @@ export default function UserDetailPage() {
               <span className="capitalize">{u.authProvider}</span>
               <span>· joined {date(u.createdAt)}</span>
               <span>· signed in {ago(u.lastSignInAt)}</span>
+              {u.phone && <span>· {u.phone}</span>}
               {!u.emailConfirmedAt && <Pill tone="warn">email unconfirmed</Pill>}
             </div>
             <p className="mt-1 font-mono text-[11px] text-faint">{u.id}</p>
@@ -237,6 +238,7 @@ export default function UserDetailPage() {
                   {int(d.resume.charCount)} chars · {ago(d.resume.createdAt)}
                 </span>
               </div>
+              {d.resume.phone && <p className="text-xs text-muted">Phone on resume: {d.resume.phone}</p>}
               {d.resume.error && <p className="text-xs text-warn">{d.resume.error}</p>}
               {profile && (
                 <div className="space-y-2 rounded-xl border border-line bg-bg p-3">

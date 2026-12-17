@@ -30,6 +30,8 @@ interface UserRow {
   devices: number;
   questions: number;
   has_resume: boolean;
+  phone: string | null;
+  resume_phone: string | null;
 }
 
 const toUserRow = (r: UserRow, online: Set<string>): AdminUserRow => ({
@@ -44,8 +46,16 @@ const toUserRow = (r: UserRow, online: Set<string>): AdminUserRow => ({
   devices: r.devices,
   questions: r.questions,
   hasResume: r.has_resume,
+  phone: r.phone,
+  resumePhone: r.resume_phone,
   online: online.has(r.id),
 });
+
+/** Joins the latest resume's phone number as rp.phone. */
+const RESUME_PHONE = sql`
+  left join lateral (
+    select r.phone from public.resumes r where r.user_id = u.id order by r.created_at desc limit 1
+  ) rp on true`;
 
 interface TurnRow {
   id: string;
@@ -139,6 +149,8 @@ export default async function adminUserRoutes(app: FastifyInstance) {
     '/admin/users',
     async (req): Promise<Paged<AdminUserRow>> => {
       const q = (req.query.q ?? '').trim();
+      // Phone numbers are stored without spaces; match them however they were typed.
+      const phoneQ = /^[+\d\s().-]{4,}$/.test(q) ? q.replace(/\D/g, '') : '';
       const plan = req.query.plan ?? '';
       const status = req.query.status ?? '';
       const page = pageOf(req.query.page);
@@ -153,10 +165,13 @@ export default async function adminUserRoutes(app: FastifyInstance) {
           (select count(*)::int from public.devices d where d.user_id = u.id) as devices,
           (select count(*)::int from public.live_turns t where t.user_id = u.id and t.status <> 'blocked') as questions,
           exists (select 1 from public.resumes r where r.user_id = u.id) as has_resume,
+          u.phone, rp.phone as resume_phone,
           count(*) over()::int as total
         from public.users u
         left join auth.users a on a.id = u.id
-        where (${q} = '' or u.email ilike ${likePattern(q)} or u.id::text = ${q})
+        ${RESUME_PHONE}
+        where (${q} = '' or u.email ilike ${likePattern(q)} or u.id::text = ${q}
+            or (${phoneQ} <> '' and (u.phone like ${`%${phoneQ}%`} or rp.phone like ${`%${phoneQ}%`})))
           and (${plan} = '' or public.current_plan(u.plan, u.plan_expires_at) = ${plan})
           and (${status} = '' or u.status = ${status})
         order by ${order}
@@ -176,12 +191,13 @@ export default async function adminUserRoutes(app: FastifyInstance) {
         trial_status: FreeTrialStatus;
       })[]>`
         select u.id, u.email, u.auth_provider, public.current_plan(u.plan, u.plan_expires_at) as plan, u.status, u.created_at, u.last_active_at, u.admin_note,
-          u.trial_seconds, u.trial_used_seconds, u.trial_status,
+          u.trial_seconds, u.trial_used_seconds, u.trial_status, u.phone, rp.phone as resume_phone,
           a.last_sign_in_at, a.email_confirmed_at,
           (select count(*)::int from public.devices d where d.user_id = u.id) as devices,
           (select count(*)::int from public.live_turns t where t.user_id = u.id and t.status <> 'blocked') as questions,
           exists (select 1 from public.resumes r where r.user_id = u.id) as has_resume
         from public.users u left join auth.users a on a.id = u.id
+        ${RESUME_PHONE}
         where u.id = ${id}`,
       sql<{
         questions: number; questions_7d: number; questions_today: number; tokens_in: string; tokens_out: string;
@@ -201,8 +217,8 @@ export default async function adminUserRoutes(app: FastifyInstance) {
         from public.live_turns where user_id = ${id}`,
       sql<{ id: string; os: string; os_version: string | null; app_version: string | null; last_seen: Date }[]>`
         select id, os, os_version, app_version, last_seen from public.devices where user_id = ${id} order by last_seen desc`,
-      sql<{ id: string; file_name: string; status: string; error: string | null; char_count: number; parsed_json: unknown; created_at: Date }[]>`
-        select id, file_name, status, error, length(text) as char_count, parsed_json, created_at
+      sql<{ id: string; file_name: string; status: string; error: string | null; char_count: number; phone: string | null; parsed_json: unknown; created_at: Date }[]>`
+        select id, file_name, status, error, length(text) as char_count, phone, parsed_json, created_at
         from public.resumes where user_id = ${id} order by created_at desc limit 1`,
       sql<InterviewRow[]>`
         select i.id, i.user_id, u.email, i.field, i.company, i.role, i.round_type, length(i.jd_text) as jd_chars, i.created_at, i.updated_at
@@ -268,7 +284,7 @@ export default async function adminUserRoutes(app: FastifyInstance) {
       resume: resume
         ? {
             id: resume.id, fileName: resume.file_name, status: resume.status, error: resume.error,
-            charCount: resume.char_count, profile: resume.parsed_json, createdAt: resume.created_at.toISOString(),
+            charCount: resume.char_count, phone: resume.phone, profile: resume.parsed_json, createdAt: resume.created_at.toISOString(),
           }
         : null,
       interviews: interviews.map(toInterview),

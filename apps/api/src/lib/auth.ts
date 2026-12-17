@@ -1,5 +1,6 @@
 import type { FastifyReply, FastifyRequest } from 'fastify';
 import { createRemoteJWKSet, decodeProtectedHeader, jwtVerify, type JWTPayload } from 'jose';
+import { normalizePhone } from '@parakeet/shared';
 import { env } from '../env.js';
 import { sql } from './db.js';
 
@@ -9,6 +10,8 @@ export interface AuthUser {
   provider: string;
   /** Full name given at sign-up (Supabase user_metadata.full_name), if any. */
   name: string;
+  /** Phone number given at sign-up (user_metadata.phone), in international form; null if none. */
+  phone: string | null;
 }
 
 declare module 'fastify' {
@@ -25,7 +28,7 @@ const hsSecret = env.SUPABASE_JWT_SECRET ? new TextEncoder().encode(env.SUPABASE
 export async function verifyAccessToken(token: string): Promise<AuthUser> {
   const { alg } = decodeProtectedHeader(token);
   const opts = { issuer, audience: 'authenticated' };
-  let payload: JWTPayload & { email?: string; app_metadata?: { provider?: string }; user_metadata?: { full_name?: unknown } };
+  let payload: JWTPayload & { email?: string; app_metadata?: { provider?: string }; user_metadata?: { full_name?: unknown; phone?: unknown } };
   if (alg === 'HS256') {
     if (!hsSecret) throw new Error('HS256 token but SUPABASE_JWT_SECRET is not set');
     ({ payload } = await jwtVerify(token, hsSecret, opts));
@@ -38,6 +41,8 @@ export async function verifyAccessToken(token: string): Promise<AuthUser> {
     email: payload.email ?? '',
     provider: payload.app_metadata?.provider ?? 'email',
     name: typeof payload.user_metadata?.full_name === 'string' ? payload.user_metadata.full_name.trim().slice(0, 80) : '',
+    // Users can edit their own metadata, so it's checked again here.
+    phone: typeof payload.user_metadata?.phone === 'string' ? normalizePhone(payload.user_metadata.phone) : null,
   };
 }
 

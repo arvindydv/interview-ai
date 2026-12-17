@@ -31,16 +31,16 @@ export default async function meRoutes(app: FastifyInstance) {
 
   // Returns the app-side user, creating it on first sign-in.
   app.get('/v1/me', async (req): Promise<Me> => {
-    const { id, email, provider, name } = req.user;
+    const { id, email, provider, name, phone } = req.user;
     const [row] = await sql<
       {
         id: string; email: string; auth_provider: string; plan: string; plan_expires_at: Date | null; created_at: Date;
         trial_seconds: number; trial_used_seconds: number; trial_status: Me['trialStatus']; inserted: boolean; partner: boolean;
       }[]
     >`
-      insert into public.users (id, email, auth_provider)
-      values (${id}, ${email}, ${provider})
-      on conflict (id) do update set email = excluded.email
+      insert into public.users (id, email, auth_provider, phone)
+      values (${id}, ${email}, ${provider}, ${phone})
+      on conflict (id) do update set email = excluded.email, phone = coalesce(excluded.phone, users.phone)
       returning id, email, auth_provider, public.current_plan(plan, plan_expires_at) as plan,
         case when plan_expires_at > now() then plan_expires_at end as plan_expires_at,
         created_at, trial_seconds, trial_used_seconds, trial_status, (xmax = 0) as inserted,
